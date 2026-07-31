@@ -52,6 +52,7 @@ goose's architecture is designed for extensibility. Organizations can create "re
 | Build a new UI (web, mobile) | Integrate with `goose serve` over ACP | High |
 | Create guided workflows | Recipes (YAML-based task definitions) | Low |
 | Build complex multi-step workflows | Recipes with sub-recipes and subagents | Medium |
+| Offer deployment-selected subagent roles | `--delegate-profile NAME=PATH` on `goose acp` or `goose serve` | Low |
 
 ## Getting Started
 
@@ -71,6 +72,31 @@ cd goose
 ### 3. Build and Distribute
 
 See [BUILDING_LINUX.md](BUILDING_LINUX.md) and [ui/desktop/README.md](ui/desktop/README.md) for platform-specific build instructions.
+
+### Profile-only Subagent Delegation
+
+ACP hosts that define their complete subagent model policy can bind stable role
+names to exact recipe files:
+
+```bash
+goose acp \
+  --delegate-profile survey=/etc/goose/profiles/survey.json \
+  --delegate-profile review=/etc/goose/profiles/review.json
+```
+
+Once any profile is supplied, the `delegate` tool requires one of those names
+and task instructions. Provider, model, temperature, turn limit, extension,
+and working-directory overrides are removed from the tool schema. Each recipe
+must declare role instructions plus exact provider, model, and maximum-turn
+settings. An optional temperature must be finite and non-negative. The subagent
+inherits the parent session's extensions. Omitting the flag preserves goose's
+default delegation behavior. Configuring at least one profile makes goose's
+Summon extension available alongside client-supplied MCP extensions; the
+`summon` extension name is reserved for that profile-aware implementation in
+this mode. At startup, goose
+materializes each exact model configuration and initializes its provider; it
+does not treat model-discovery catalogs as exhaustive or substitute a fallback
+model. A remote endpoint may still reject an opaque model name on first use.
 
 ## Important Considerations
 

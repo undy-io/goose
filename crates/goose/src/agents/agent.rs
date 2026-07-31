@@ -11,6 +11,7 @@ use tracing_futures::Instrument;
 use uuid::Uuid;
 
 use super::container::Container;
+use super::delegation_profile::DelegationProfileCatalog;
 use super::final_output_tool::FinalOutputTool;
 use super::mcp_client::GooseMcpHostInfo;
 use super::platform_tools;
@@ -360,6 +361,13 @@ impl Agent {
     }
 
     pub fn with_config(config: AgentConfig) -> Self {
+        Self::with_config_and_delegation_profiles(config, DelegationProfileCatalog::default())
+    }
+
+    pub fn with_config_and_delegation_profiles(
+        config: AgentConfig,
+        delegation_profiles: DelegationProfileCatalog,
+    ) -> Self {
         let (tool_tx, tool_rx) = mpsc::channel(32);
         let provider = Arc::new(Mutex::new(None));
 
@@ -390,12 +398,13 @@ impl Agent {
             provider: provider.clone(),
             config,
             current_goose_mode: Mutex::new(initial_mode),
-            extension_manager: Arc::new(ExtensionManager::new(
+            extension_manager: Arc::new(ExtensionManager::new_with_delegation_profiles(
                 provider.clone(),
                 session_manager,
                 client_name,
                 capabilities,
                 use_login_shell_path,
+                delegation_profiles,
             )),
             final_output_tool: Arc::new(Mutex::new(None)),
             frontend_extensions: Mutex::new(HashMap::new()),

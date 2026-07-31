@@ -1,5 +1,8 @@
 use crate::{
-    agents::{subagent_task_config::TaskConfig, Agent, AgentConfig, AgentEvent, SessionConfig},
+    agents::{
+        subagent_task_config::TaskConfig, Agent, AgentConfig, AgentEvent, DelegationProfileCatalog,
+        SessionConfig,
+    },
     conversation::{
         message::{Message, MessageContent},
         Conversation,
@@ -45,14 +48,33 @@ pub struct SubagentRunParams {
 }
 
 pub async fn run_subagent_task(params: SubagentRunParams) -> Result<String, anyhow::Error> {
+    run_subagent_task_inner(params, DelegationProfileCatalog::default()).await
+}
+
+pub async fn run_subagent_task_with_delegation_profiles(
+    params: SubagentRunParams,
+    delegation_profiles: DelegationProfileCatalog,
+) -> Result<String, anyhow::Error> {
+    if delegation_profiles.is_empty() {
+        return run_subagent_task(params).await;
+    }
+    run_subagent_task_inner(params, delegation_profiles).await
+}
+
+async fn run_subagent_task_inner(
+    params: SubagentRunParams,
+    delegation_profiles: DelegationProfileCatalog,
+) -> Result<String, anyhow::Error> {
     let return_last_only = params.return_last_only;
-    let (messages, final_output) = get_agent_messages(params).await.map_err(|e| {
-        ErrorData::new(
-            ErrorCode::INTERNAL_ERROR,
-            format!("Failed to execute task: {}", e),
-            None,
-        )
-    })?;
+    let (messages, final_output) = get_agent_messages(params, delegation_profiles)
+        .await
+        .map_err(|e| {
+            ErrorData::new(
+                ErrorCode::INTERNAL_ERROR,
+                format!("Failed to execute task: {}", e),
+                None,
+            )
+        })?;
 
     if let Some(output) = final_output {
         return Ok(output);
@@ -118,7 +140,10 @@ fn extract_response_text(messages: &Conversation, return_last_only: bool) -> Str
 
 pub const SUBAGENT_TOOL_REQUEST_TYPE: &str = "subagent_tool_request";
 
-fn get_agent_messages(params: SubagentRunParams) -> AgentMessagesFuture {
+fn get_agent_messages(
+    params: SubagentRunParams,
+    delegation_profiles: DelegationProfileCatalog,
+) -> AgentMessagesFuture {
     Box::pin(async move {
         let SubagentRunParams {
             config,
@@ -137,7 +162,10 @@ fn get_agent_messages(params: SubagentRunParams) -> AgentMessagesFuture {
             .clone()
             .unwrap_or_else(|| "Begin.".to_string());
 
-        let agent = Arc::new(Agent::with_config(config));
+        let agent = Arc::new(Agent::with_config_and_delegation_profiles(
+            config,
+            delegation_profiles,
+        ));
 
         agent
             .update_provider(

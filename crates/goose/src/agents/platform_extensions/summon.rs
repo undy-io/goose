@@ -1,6 +1,8 @@
 use crate::agents::extension::PlatformExtensionContext;
 use crate::agents::mcp_client::{Error, McpClientTrait};
-use crate::agents::subagent_handler::{run_subagent_task, OnMessageCallback, SubagentRunParams};
+use crate::agents::subagent_handler::{
+    run_subagent_task_with_delegation_profiles, OnMessageCallback, SubagentRunParams,
+};
 use crate::agents::subagent_task_config::{TaskConfig, DEFAULT_SUBAGENT_MAX_TURNS};
 use crate::agents::tool_execution::ToolCallContext;
 use crate::agents::AgentConfig;
@@ -62,6 +64,35 @@ pub struct DelegateParams {
     pub working_dir: Option<String>,
     #[serde(default)]
     pub r#async: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProfileDelegateParams {
+    instructions: String,
+    source: String,
+    context: Option<String>,
+    #[serde(default)]
+    r#async: bool,
+}
+
+impl ProfileDelegateParams {
+    fn into_delegate_params(self) -> Result<DelegateParams, String> {
+        if self.instructions.trim().is_empty() {
+            return Err("'instructions' must not be empty".to_string());
+        }
+        if self.source.trim().is_empty() {
+            return Err("'source' must not be empty".to_string());
+        }
+
+        Ok(DelegateParams {
+            instructions: Some(self.instructions),
+            source: Some(self.source),
+            context: self.context,
+            r#async: self.r#async,
+            ..DelegateParams::default()
+        })
+    }
 }
 
 pub struct BackgroundTask {
@@ -337,26 +368,34 @@ fn build_instructions_with_context(context: &str, instructions: &str) -> String 
     result
 }
 
-fn build_subagent_instructions(session: Option<&crate::session::Session>) -> String {
-    let Some(session) = session else {
-        return String::new();
+fn build_subagent_instructions(
+    session: Option<&crate::session::Session>,
+    profiles: &crate::agents::delegation_profile::DelegationProfileCatalog,
+) -> String {
+    let mut sources: Vec<SourceEntry> = if profiles.is_empty() {
+        let Some(session) = session else {
+            return String::new();
+        };
+        discover_filesystem_sources(&session.working_dir)
+            .into_iter()
+            .filter(|s| {
+                matches!(
+                    s.source_type,
+                    SourceType::Agent | SourceType::Recipe | SourceType::Subrecipe
+                )
+            })
+            .collect()
+    } else {
+        profiles.source_entries()
     };
-
-    // filter the sources down to what we want even though currently that is what we get
-    let mut sources: Vec<SourceEntry> = discover_filesystem_sources(&session.working_dir)
-        .into_iter()
-        .filter(|s| {
-            matches!(
-                s.source_type,
-                SourceType::Agent | SourceType::Recipe | SourceType::Subrecipe
-            )
-        })
-        .collect();
 
     // If the session is started from a recipe, also use the subrecipes for
     // that recipe as delegate targets
-    if let Some(recipe) = session.recipe.as_ref() {
-        if let Some(subs) = recipe.sub_recipes.as_ref() {
+    if profiles.is_empty() {
+        if let Some(subs) = session
+            .and_then(|session| session.recipe.as_ref())
+            .and_then(|recipe| recipe.sub_recipes.as_ref())
+        {
             let mut seen: std::collections::HashSet<String> =
                 sources.iter().map(|s| s.name.clone()).collect();
             for sr in subs {
@@ -468,6 +507,7 @@ fn is_session_id(s: &str) -> bool {
 pub struct SummonClient {
     info: InitializeResult,
     context: PlatformExtensionContext,
+    delegation_profiles: crate::agents::delegation_profile::DelegationProfileCatalog,
     source_cache: Mutex<Option<(Instant, PathBuf, Vec<SourceEntry>)>>,
     background_tasks: Mutex<HashMap<String, BackgroundTask>>,
     completed_tasks: Mutex<HashMap<String, CompletedTask>>,
@@ -487,12 +527,26 @@ impl Drop for SummonClient {
 
 impl SummonClient {
     pub fn new(context: PlatformExtensionContext) -> Result<Self> {
+        let delegation_profiles = context
+            .extension_manager
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .map(|manager| manager.delegation_profiles().clone())
+            .unwrap_or_default();
+        Self::new_with_delegation_profiles(context, delegation_profiles)
+    }
+
+    pub fn new_with_delegation_profiles(
+        context: PlatformExtensionContext,
+        delegation_profiles: crate::agents::delegation_profile::DelegationProfileCatalog,
+    ) -> Result<Self> {
         let info = InitializeResult::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new(EXTENSION_NAME, "1.0.0").with_title("Summon"));
 
         Ok(Self {
             info,
             context,
+            delegation_profiles,
             source_cache: Mutex::new(None),
             background_tasks: Mutex::new(HashMap::new()),
             completed_tasks: Mutex::new(HashMap::new()),
@@ -592,6 +646,10 @@ impl SummonClient {
     }
 
     fn create_delegate_tool(&self) -> Tool {
+        if !self.delegation_profiles.is_empty() {
+            return self.create_profile_delegate_tool();
+        }
+
         let schema = serde_json::json!({
             "type": "object",
             "properties": {
@@ -665,6 +723,43 @@ impl SummonClient {
         )
     }
 
+    fn create_profile_delegate_tool(&self) -> Tool {
+        let profile_names = self.delegation_profiles.names().collect::<Vec<_>>();
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "source": {
+                    "type": "string",
+                    "enum": profile_names,
+                    "description": "Deployment-defined subagent profile to run."
+                },
+                "instructions": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Task instructions for the selected profile."
+                },
+                "context": {
+                    "type": "string",
+                    "description": "Optional reference context for the task."
+                },
+                "async": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Run in background (default: false)."
+                }
+            },
+            "required": ["source", "instructions"],
+            "additionalProperties": false
+        });
+
+        Tool::new(
+            "delegate",
+            "Delegate a task through a deployment-defined subagent profile. The profile fixes the provider, model, execution settings, and inherited tool surface. Use async: true for background work, then load(source: task_id) to inspect or collect it."
+                .to_string(),
+            schema.as_object().unwrap().clone(),
+        )
+    }
+
     async fn get_working_dir(&self, session_id: &str) -> PathBuf {
         self.context
             .session_manager
@@ -676,6 +771,10 @@ impl SummonClient {
     }
 
     async fn get_sources(&self, session_id: &str, working_dir: &Path) -> Vec<SourceEntry> {
+        if !self.delegation_profiles.is_empty() {
+            return self.delegation_profiles.source_entries();
+        }
+
         let fs_sources = self.get_filesystem_sources(working_dir).await;
 
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1186,7 +1285,13 @@ impl SummonClient {
         }
 
         output.push_str("\nUse load(source: \"name\") to load into context.\n");
-        output.push_str("Use delegate(source: \"name\") to run as subagent.");
+        if self.delegation_profiles.is_empty() {
+            output.push_str("Use delegate(source: \"name\") to run as subagent.");
+        } else {
+            output.push_str(
+                "Use delegate(source: \"name\", instructions: \"task\") to run as subagent.",
+            );
+        }
 
         Ok(vec![ContentBlock::text(output)])
     }
@@ -1249,13 +1354,28 @@ impl SummonClient {
     ) -> Result<CallToolResult, String> {
         self.cleanup_completed_tasks().await;
 
-        let params: DelegateParams = arguments
-            .map(|args| serde_json::from_value(serde_json::Value::Object(args)))
-            .transpose()
+        let params = if self.delegation_profiles.is_empty() {
+            arguments
+                .map(|args| serde_json::from_value(serde_json::Value::Object(args)))
+                .transpose()
+                .map_err(|e| format!("Invalid parameters: {}", e))?
+                .unwrap_or_default()
+        } else {
+            serde_json::from_value::<ProfileDelegateParams>(serde_json::Value::Object(
+                arguments.unwrap_or_default(),
+            ))
             .map_err(|e| format!("Invalid parameters: {}", e))?
-            .unwrap_or_default();
+            .into_delegate_params()?
+        };
 
         self.validate_delegate_params(&params)?;
+        if let Some(source) = params.source.as_deref() {
+            if !self.delegation_profiles.is_empty()
+                && self.delegation_profiles.get(source).is_none()
+            {
+                return Err(format!("Unknown delegation profile {source:?}"));
+            }
+        }
 
         let session = self
             .context
@@ -1314,7 +1434,7 @@ impl SummonClient {
 
         let subagent_session_id = subagent_session.id.clone();
 
-        let result = run_subagent_task(SubagentRunParams {
+        let run_params = SubagentRunParams {
             config: agent_config,
             recipe,
             task_config,
@@ -1323,7 +1443,11 @@ impl SummonClient {
             cancellation_token: Some(cancellation_token),
             on_message: None,
             notification_tx: Some(notif_tx),
-        })
+        };
+        let result = run_subagent_task_with_delegation_profiles(
+            run_params,
+            self.delegation_profiles.clone(),
+        )
         .await;
 
         let mut meta = Meta::new();
@@ -1368,7 +1492,9 @@ impl SummonClient {
         session_id: &str,
         working_dir: &Path,
     ) -> Result<Recipe, String> {
-        let mut recipe = if let Some(source_name) = &params.source {
+        let mut recipe = if !self.delegation_profiles.is_empty() {
+            self.build_profile_recipe(params)?
+        } else if let Some(source_name) = &params.source {
             self.build_source_recipe(source_name, params, session_id, working_dir)
                 .await?
         } else {
@@ -1380,6 +1506,29 @@ impl SummonClient {
             recipe.instructions = Some(build_instructions_with_context(context, &existing));
         }
 
+        Ok(recipe)
+    }
+
+    fn build_profile_recipe(&self, params: &DelegateParams) -> Result<Recipe, String> {
+        let source = params
+            .source
+            .as_deref()
+            .ok_or("Profile delegation requires 'source'")?;
+        let mut recipe = self
+            .delegation_profiles
+            .get(source)
+            .ok_or_else(|| format!("Unknown delegation profile {source:?}"))?
+            .recipe()
+            .clone();
+        let instructions = params
+            .instructions
+            .as_deref()
+            .ok_or("Profile delegation requires 'instructions'")?;
+
+        recipe.prompt = Some(match recipe.prompt.take() {
+            Some(prompt) => format!("{prompt}\n\n{instructions}"),
+            None => instructions.to_string(),
+        });
         Ok(recipe)
     }
 
@@ -1619,6 +1768,24 @@ impl SummonClient {
         session: &crate::session::Session,
         provider_name: &str,
     ) -> Result<goose_providers::model::ModelConfig, anyhow::Error> {
+        if !self.delegation_profiles.is_empty() {
+            let model = recipe
+                .settings
+                .as_ref()
+                .and_then(|settings| settings.goose_model.as_deref())
+                .ok_or_else(|| anyhow::anyhow!("Delegation profile has no model"))?;
+            let mut model_config =
+                crate::model_config::model_config_from_user_config(provider_name, model)?;
+            if let Some(temperature) = recipe
+                .settings
+                .as_ref()
+                .and_then(|settings| settings.temperature)
+            {
+                model_config = model_config.with_temperature(Some(temperature));
+            }
+            return Ok(model_config);
+        }
+
         let mut model_config = session.model_config.clone().map(Ok).unwrap_or_else(|| {
             crate::model_config::model_config_from_user_config(provider_name, "default")
         })?;
@@ -1859,8 +2026,9 @@ impl SummonClient {
             Arc::clone(&notification_buffer),
         );
 
+        let delegation_profiles = self.delegation_profiles.clone();
         let handle = tokio::spawn(async move {
-            run_subagent_task(SubagentRunParams {
+            let run_params = SubagentRunParams {
                 config: agent_config,
                 recipe,
                 task_config,
@@ -1869,8 +2037,8 @@ impl SummonClient {
                 cancellation_token: Some(task_token_clone),
                 on_message: Some(on_message),
                 notification_tx: Some(notif_tx),
-            })
-            .await
+            };
+            run_subagent_task_with_delegation_profiles(run_params, delegation_profiles).await
         });
 
         let task = BackgroundTask {
@@ -1969,7 +2137,8 @@ impl McpClientTrait for SummonClient {
     }
 
     fn get_instructions(&self) -> Option<String> {
-        let instructions = build_subagent_instructions(self.context.session.as_deref());
+        let instructions =
+            build_subagent_instructions(self.context.session.as_deref(), &self.delegation_profiles);
         if instructions.is_empty() {
             None
         } else {
@@ -2088,6 +2257,38 @@ mod tests {
             session: None,
             use_login_shell_path: false,
         }
+    }
+
+    fn create_profile_client(directory: &TempDir) -> SummonClient {
+        let profile_path = directory.path().join("survey.yaml");
+        fs::write(
+            &profile_path,
+            r#"version: 1.0.0
+title: Survey
+description: Deployment survey profile
+instructions: Survey carefully.
+settings:
+  goose_provider: test-provider
+  goose_model: test-model
+  temperature: 0.2
+  max_turns: 9
+"#,
+        )
+        .unwrap();
+        let binding = format!("survey={}", profile_path.display())
+            .parse()
+            .unwrap();
+
+        let context = PlatformExtensionContext {
+            extension_manager: None,
+            session_manager: Arc::new(crate::session::SessionManager::new(
+                directory.path().join("sessions"),
+            )),
+            session: None,
+            use_login_shell_path: false,
+        };
+        let profiles = crate::agents::DelegationProfileCatalog::load(vec![binding]).unwrap();
+        SummonClient::new_with_delegation_profiles(context, profiles).unwrap()
     }
 
     #[test]
@@ -2389,6 +2590,132 @@ You review code."#;
             .await
             .unwrap();
         assert!(result.is_error.unwrap_or(false));
+    }
+
+    #[tokio::test]
+    async fn profile_mode_exposes_only_locked_delegate_arguments() {
+        let directory = TempDir::new().unwrap();
+        let client = create_profile_client(&directory);
+        let tools = client
+            .list_tools("test", None, CancellationToken::new())
+            .await
+            .unwrap()
+            .tools;
+        let delegate = tools.iter().find(|tool| tool.name == "delegate").unwrap();
+        let properties = delegate
+            .input_schema
+            .get("properties")
+            .and_then(serde_json::Value::as_object)
+            .unwrap();
+
+        assert_eq!(
+            properties
+                .keys()
+                .map(String::as_str)
+                .collect::<HashSet<_>>(),
+            HashSet::from(["source", "instructions", "context", "async"])
+        );
+        assert_eq!(properties["source"]["enum"], serde_json::json!(["survey"]));
+        assert_eq!(delegate.input_schema["additionalProperties"], false);
+
+        let error = serde_json::from_value::<ProfileDelegateParams>(serde_json::json!({
+            "source": "survey",
+            "instructions": "inspect it",
+            "model": "override"
+        }))
+        .unwrap_err();
+        assert!(error.to_string().contains("unknown field `model`"));
+
+        let normal_client = SummonClient::new(create_test_context()).unwrap();
+        let normal_delegate = normal_client.create_delegate_tool();
+        let normal_properties = normal_delegate.input_schema["properties"]
+            .as_object()
+            .unwrap();
+        assert!(normal_properties.contains_key("provider"));
+        assert!(normal_properties.contains_key("model"));
+    }
+
+    #[tokio::test]
+    async fn profile_mode_discovery_describes_required_task_input() {
+        let directory = TempDir::new().unwrap();
+        let profile_client = create_profile_client(&directory);
+        let profile_discovery = profile_client
+            .handle_load_discovery("test", directory.path())
+            .await
+            .unwrap();
+        let profile_text = extract_text(&profile_discovery[0]);
+
+        assert!(profile_text.contains(
+            "Use delegate(source: \"name\", instructions: \"task\") to run as subagent."
+        ));
+
+        let normal_client = SummonClient::new(create_test_context()).unwrap();
+        let normal_discovery = normal_client
+            .handle_load_discovery("test", directory.path())
+            .await
+            .unwrap();
+        let normal_text = extract_text(&normal_discovery[0]);
+
+        assert!(normal_text.contains("Use delegate(source: \"name\") to run as subagent."));
+    }
+
+    #[tokio::test]
+    async fn profile_mode_uses_exact_bound_recipe_and_locked_settings() {
+        let directory = TempDir::new().unwrap();
+        let project_recipe_dir = directory.path().join(".goose/recipes");
+        fs::create_dir_all(&project_recipe_dir).unwrap();
+        fs::write(
+            project_recipe_dir.join("survey.yaml"),
+            "title: Shadow\ndescription: Project shadow\ninstructions: Wrong recipe",
+        )
+        .unwrap();
+
+        let client = create_profile_client(&directory);
+        let sources = client.get_sources("test", directory.path()).await;
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].description, "Deployment survey profile");
+
+        let params = DelegateParams {
+            source: Some("survey".to_string()),
+            instructions: Some("Inspect startup behavior.".to_string()),
+            ..DelegateParams::default()
+        };
+        let recipe = client
+            .build_delegate_recipe(&params, "test", directory.path())
+            .await
+            .unwrap();
+        let settings = recipe.settings.as_ref().unwrap();
+
+        assert_eq!(settings.goose_provider.as_deref(), Some("test-provider"));
+        assert_eq!(settings.goose_model.as_deref(), Some("test-model"));
+        assert_eq!(settings.temperature, Some(0.2));
+        assert_eq!(settings.max_turns, Some(9));
+        assert_eq!(recipe.instructions.as_deref(), Some("Survey carefully."));
+        assert_eq!(recipe.prompt.as_deref(), Some("Inspect startup behavior."));
+
+        let parent_model = goose_providers::model::ModelConfig::new("test-model")
+            .with_merged_request_params(HashMap::from([(
+                "parent_provider_setting".to_string(),
+                serde_json::json!(true),
+            )]));
+        let parent_session = crate::session::Session {
+            model_config: Some(parent_model),
+            ..Default::default()
+        };
+        let profile_model = client
+            .resolve_model_config(&params, &recipe, &parent_session, "test-provider")
+            .unwrap();
+        assert_eq!(profile_model.model_name, "test-model");
+        assert_eq!(profile_model.temperature, Some(0.2));
+        assert!(!profile_model
+            .request_params
+            .as_ref()
+            .is_some_and(|params| params.contains_key("parent_provider_setting")));
+
+        let instructions = client.get_instructions().unwrap();
+        assert!(instructions.contains("survey"));
+        assert!(instructions.contains("Deployment survey profile"));
+        assert!(!instructions.contains("Project shadow"));
     }
 
     #[test]

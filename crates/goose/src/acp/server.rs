@@ -211,6 +211,7 @@ pub struct GooseAcpAgent {
     provider_inventory: ProviderInventoryService,
     additional_source_roots: Vec<SourceRoot>,
     recipe_path_cache: Arc<Mutex<HashMap<String, PathBuf>>>,
+    delegation_profiles: crate::agents::delegation_profile::DelegationProfileCatalog,
 }
 
 fn meta_string(
@@ -391,14 +392,18 @@ fn mcp_server_to_extension_config(mcp_server: McpServer) -> Result<ExtensionConf
 }
 
 fn push_or_replace_extension(extensions: &mut Vec<ExtensionConfig>, extension: ExtensionConfig) {
-    let name = extension.name().to_string();
-    if let Some(index) = extensions
-        .iter()
-        .position(|existing| existing.name() == name)
-    {
-        extensions.remove(index);
-    }
+    let key = extension.key();
+    extensions.retain(|existing| existing.key() != key);
     extensions.push(extension);
+}
+
+fn ensure_profile_summon_extension(
+    delegation_profiles: &crate::agents::DelegationProfileCatalog,
+    extensions: &mut Vec<ExtensionConfig>,
+) {
+    if !delegation_profiles.is_empty() {
+        push_or_replace_extension(extensions, builtin_to_extension_config("summon"));
+    }
 }
 
 fn resolve_default_provider_model_config(
@@ -591,6 +596,17 @@ impl GooseAcpAgent {
 
     // TODO: goose reads Paths::in_state_dir globally (e.g. RequestLog), ignoring this data_dir.
     pub async fn new(options: GooseAcpAgentOptions) -> Result<Self> {
+        Self::new_with_delegation_profiles(
+            options,
+            crate::agents::DelegationProfileCatalog::default(),
+        )
+        .await
+    }
+
+    pub async fn new_with_delegation_profiles(
+        options: GooseAcpAgentOptions,
+        delegation_profiles: crate::agents::DelegationProfileCatalog,
+    ) -> Result<Self> {
         let session_manager = Arc::new(SessionManager::new(options.data_dir));
 
         // Eagerly initialize the SQLite pool so it's ready when providers/sessions need it.
@@ -609,7 +625,14 @@ impl GooseAcpAgent {
             options.disable_session_naming,
             options.goose_platform.clone(),
         );
-        let agent_manager = Arc::new(AgentManager::new(agent_config, None).await?);
+        let agent_manager = Arc::new(
+            AgentManager::new_with_delegation_profiles(
+                agent_config,
+                None,
+                delegation_profiles.clone(),
+            )
+            .await?,
+        );
 
         Ok(Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -634,6 +657,7 @@ impl GooseAcpAgent {
             provider_inventory,
             additional_source_roots: options.additional_source_roots,
             recipe_path_cache: Arc::new(Mutex::new(HashMap::new())),
+            delegation_profiles,
         })
     }
 
@@ -743,7 +767,58 @@ impl GooseAcpAgent {
             }
         }
 
+        ensure_profile_summon_extension(&self.delegation_profiles, &mut extensions);
+
         Ok(extensions)
+    }
+
+    async fn reconcile_profile_session_extensions(
+        &self,
+        session: &Session,
+    ) -> Result<Session, agent_client_protocol::Error> {
+        if self.delegation_profiles.is_empty() {
+            return Ok(session.clone());
+        }
+
+        let (had_persisted_extensions, mut extensions) =
+            match EnabledExtensionsState::from_extension_data(&session.extension_data) {
+                Some(state) => (true, state.extensions),
+                None => (
+                    false,
+                    self.initial_session_extensions(
+                        Config::global(),
+                        &session.working_dir,
+                        Vec::new(),
+                        None,
+                        None,
+                    )?,
+                ),
+            };
+        let original_extensions = extensions.clone();
+        ensure_profile_summon_extension(&self.delegation_profiles, &mut extensions);
+        if had_persisted_extensions && extensions == original_extensions {
+            return Ok(session.clone());
+        }
+
+        let mut extension_data = session.extension_data.clone();
+        EnabledExtensionsState::new(extensions)
+            .to_extension_data(&mut extension_data)
+            .internal_err_ctx("Failed to reconcile delegation-profile extensions")?;
+
+        self.session_manager
+            .update(&session.id)
+            .extension_data(extension_data)
+            .apply()
+            .await
+            .internal_err_ctx("Failed to persist delegation-profile extensions")?;
+        self.agent_manager
+            .remove_session_if_loaded(&session.id)
+            .await
+            .internal_err_ctx("Failed to reload delegation-profile extensions")?;
+        self.session_manager
+            .get_session(&session.id, false)
+            .await
+            .internal_err_ctx("Failed to reload delegation-profile session")
     }
 
     async fn apply_acp_extension_overrides(
@@ -813,13 +888,14 @@ impl GooseAcpAgent {
         cx: &ConnectionTo<Client>,
         session: &Session,
     ) -> Result<(Arc<Agent>, Vec<ExtensionLoadResult>), agent_client_protocol::Error> {
+        let session = self.reconcile_profile_session_extensions(session).await?;
         let agent_result = self
             .get_or_create_session_agent_with_results(cx, session.id.clone())
             .await?;
         let agent = agent_result.agent.clone();
-        self.apply_acp_extension_overrides(cx, &agent, session)
+        self.apply_acp_extension_overrides(cx, &agent, &session)
             .await;
-        self.maybe_refresh_provider_inventory_with_agent(session, &agent)
+        self.maybe_refresh_provider_inventory_with_agent(&session, &agent)
             .await;
 
         Ok((agent, agent_result.extension_results))
@@ -2331,6 +2407,19 @@ pub async fn run_with_platform_tools(
     builtins: Vec<String>,
     platform_tools_enabled: bool,
 ) -> Result<()> {
+    run_configured(
+        builtins,
+        platform_tools_enabled,
+        crate::agents::DelegationProfileCatalog::default(),
+    )
+    .await
+}
+
+pub async fn run_configured(
+    builtins: Vec<String>,
+    platform_tools_enabled: bool,
+    delegation_profiles: crate::agents::DelegationProfileCatalog,
+) -> Result<()> {
     info!("listening on stdio");
 
     let outgoing = tokio::io::stdout().compat_write();
@@ -2349,7 +2438,8 @@ pub async fn run_with_platform_tools(
         server
     } else {
         server.without_platform_tools()
-    };
+    }
+    .with_delegation_profiles(delegation_profiles);
     let agent = server.create_agent().await?;
     serve(agent, incoming, outgoing).await
 }

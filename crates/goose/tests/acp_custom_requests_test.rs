@@ -45,6 +45,29 @@ fn write_acp_global_config(contents: &str) -> PathBuf {
     config_dir
 }
 
+fn load_test_delegation_profiles(
+    directory: &std::path::Path,
+) -> goose::agents::DelegationProfileCatalog {
+    let profile_path = directory.join("survey.yaml");
+    std::fs::write(
+        &profile_path,
+        r#"version: 1.0.0
+title: Survey
+description: Deployment survey profile
+instructions: Survey carefully.
+settings:
+  goose_provider: openai
+  goose_model: deployment-specific-model
+  max_turns: 5
+"#,
+    )
+    .unwrap();
+    let binding = format!("survey={}", profile_path.display())
+        .parse()
+        .unwrap();
+    goose::agents::DelegationProfileCatalog::load(vec![binding]).unwrap()
+}
+
 struct MockProvider {
     name: String,
     recommended_models: Vec<String>,
@@ -1253,6 +1276,161 @@ fn test_custom_provider_supported_models_lists_raw_provider_models() {
                 "goose-claude-opus-4-8",
                 "raw-databricks-endpoint"
             ]))
+        );
+    });
+}
+
+#[test]
+#[serial]
+fn test_configured_delegation_profiles_reach_acp_agent_mentions() {
+    write_acp_global_config(DEFAULT_ACP_TEST_CONFIG);
+    run_test(async move {
+        let directory = tempfile::tempdir().unwrap();
+        let delegation_profiles = load_test_delegation_profiles(directory.path());
+        let openai = OpenAiFixture::new(vec![], Arc::new(IgnoreSessionId)).await;
+        let conn = AcpServerConnection::new(
+            TestConnectionConfig {
+                delegation_profiles,
+                ..Default::default()
+            },
+            openai,
+        )
+        .await;
+
+        let response = send_custom(
+            conn.cx(),
+            "_goose/unstable/agent-mentions/list",
+            serde_json::json!({ "cwd": directory.path() }),
+        )
+        .await
+        .expect("profile-backed agent mentions should succeed");
+
+        assert_eq!(response["agents"].as_array().unwrap().len(), 1);
+        assert_eq!(response["agents"][0]["name"], "survey");
+        assert_eq!(response["agents"][0]["mention"], "@survey");
+        assert_eq!(
+            response["agents"][0]["description"],
+            "Deployment survey profile"
+        );
+    });
+}
+
+#[test]
+#[serial]
+fn test_delegation_profiles_enable_summon_alongside_client_mcp_servers() {
+    write_acp_global_config(DEFAULT_ACP_TEST_CONFIG);
+    run_test(async move {
+        let directory = tempfile::tempdir().unwrap();
+        let delegation_profiles = load_test_delegation_profiles(directory.path());
+        let expected_session_id = Arc::new(IgnoreSessionId);
+        let mcp = McpFixture::new(expected_session_id.clone()).await;
+        let openai = OpenAiFixture::new(vec![], expected_session_id).await;
+        let mut conn = AcpServerConnection::new(
+            TestConnectionConfig {
+                delegation_profiles,
+                mcp_servers: vec![
+                    McpServer::Http(McpServerHttp::new("mcp-fixture", &mcp.url)),
+                    McpServer::Http(McpServerHttp::new("Summon", &mcp.url)),
+                ],
+                ..Default::default()
+            },
+            openai,
+        )
+        .await;
+
+        let SessionData { session, .. } = conn.new_session().await.unwrap();
+        let response = send_custom(
+            conn.cx(),
+            "_goose/unstable/tools/list",
+            serde_json::json!({ "sessionId": session.session_id().0 }),
+        )
+        .await
+        .expect("tool listing should succeed");
+        let tool_names = tool_names(&response);
+
+        assert!(tool_names.contains(&"delegate"));
+        assert!(tool_names.contains(&"mcp-fixture__get_code"));
+        assert!(!tool_names.contains(&"summon__get_code"));
+    });
+}
+
+#[test]
+#[serial]
+fn test_loading_profile_session_repairs_summon_without_losing_client_mcp() {
+    write_acp_global_config(DEFAULT_ACP_TEST_CONFIG);
+    run_test(async move {
+        let directory = tempfile::tempdir().unwrap();
+        let data_root = directory.path().join("data");
+        let delegation_profiles = load_test_delegation_profiles(directory.path());
+        let expected_session_id = Arc::new(IgnoreSessionId);
+        let mcp = McpFixture::new(expected_session_id.clone()).await;
+        let openai = OpenAiFixture::new(vec![], expected_session_id.clone()).await;
+        let mut conn = AcpServerConnection::new(
+            TestConnectionConfig {
+                data_root: data_root.clone(),
+                delegation_profiles: delegation_profiles.clone(),
+                mcp_servers: vec![McpServer::Http(McpServerHttp::new("mcp-fixture", &mcp.url))],
+                ..Default::default()
+            },
+            openai,
+        )
+        .await;
+
+        let SessionData { session, .. } = conn.new_session().await.unwrap();
+        let session_id = session.session_id().0.clone();
+        send_custom(
+            conn.cx(),
+            "_goose/unstable/session/extensions/remove",
+            serde_json::json!({
+                "sessionId": session_id,
+                "name": "summon",
+            }),
+        )
+        .await
+        .expect("test setup should remove summon from persisted state");
+
+        let before_reload = send_custom(
+            conn.cx(),
+            "_goose/unstable/tools/list",
+            serde_json::json!({ "sessionId": session_id }),
+        )
+        .await
+        .expect("tool listing should succeed");
+        let before_reload_names = tool_names(&before_reload);
+        assert!(!before_reload_names.contains(&"delegate"));
+        assert!(before_reload_names.contains(&"mcp-fixture__get_code"));
+
+        drop(session);
+        drop(conn);
+        tokio::task::yield_now().await;
+
+        let openai = OpenAiFixture::new(vec![], expected_session_id).await;
+        let mut conn = AcpServerConnection::new(
+            TestConnectionConfig {
+                data_root,
+                delegation_profiles,
+                ..Default::default()
+            },
+            openai,
+        )
+        .await;
+        let SessionData { session, .. } = conn.load_session(&session_id, vec![]).await.unwrap();
+        let after_reload = send_custom(
+            conn.cx(),
+            "_goose/unstable/tools/list",
+            serde_json::json!({ "sessionId": session.session_id().0 }),
+        )
+        .await
+        .expect("tool listing should succeed");
+        let after_reload_names = tool_names(&after_reload);
+
+        assert!(
+            after_reload_names.contains(&"delegate"),
+            "reloaded tools: {after_reload_names:?}"
+        );
+        assert!(
+            after_reload_names.contains(&"mcp-fixture__get_code"),
+            "reloaded tools: {after_reload_names:?}"
         );
     });
 }

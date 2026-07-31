@@ -36,6 +36,7 @@ use super::extension::{
 use super::tool_execution::{ToolCallContext, ToolCallResult};
 use super::types::SharedProvider;
 use crate::action_required_manager::ActionRequiredManager;
+use crate::agents::delegation_profile::DelegationProfileCatalog;
 use crate::agents::extension::{Envs, ProcessExit};
 use crate::agents::extension_malware_check;
 use crate::agents::mcp_client::{
@@ -186,6 +187,7 @@ pub(crate) const TRUSTED_TOOL_UPDATE_META_KEY: &str = "__goose_tool_update_meta"
 pub struct ExtensionManager {
     extensions: Mutex<HashMap<String, Extension>>,
     context: PlatformExtensionContext,
+    delegation_profiles: DelegationProfileCatalog,
     provider: SharedProvider,
     tools_cache: Mutex<Option<Arc<Vec<Tool>>>>,
     tools_cache_version: AtomicU64,
@@ -877,6 +879,24 @@ impl ExtensionManager {
         capabilities: ExtensionManagerCapabilities,
         use_login_shell_path: bool,
     ) -> Self {
+        Self::new_with_delegation_profiles(
+            provider,
+            session_manager,
+            client_name,
+            capabilities,
+            use_login_shell_path,
+            DelegationProfileCatalog::default(),
+        )
+    }
+
+    pub fn new_with_delegation_profiles(
+        provider: SharedProvider,
+        session_manager: Arc<crate::session::SessionManager>,
+        client_name: String,
+        capabilities: ExtensionManagerCapabilities,
+        use_login_shell_path: bool,
+        delegation_profiles: DelegationProfileCatalog,
+    ) -> Self {
         Self {
             extensions: Mutex::new(HashMap::new()),
             context: PlatformExtensionContext {
@@ -885,6 +905,7 @@ impl ExtensionManager {
                 session: None,
                 use_login_shell_path,
             },
+            delegation_profiles,
             provider,
             tools_cache: Mutex::new(None),
             tools_cache_version: AtomicU64::new(0),
@@ -909,6 +930,10 @@ impl ExtensionManager {
 
     pub fn get_context(&self) -> &PlatformExtensionContext {
         &self.context
+    }
+
+    pub(crate) fn delegation_profiles(&self) -> &DelegationProfileCatalog {
+        &self.delegation_profiles
     }
 
     pub fn get_provider(&self) -> &SharedProvider {

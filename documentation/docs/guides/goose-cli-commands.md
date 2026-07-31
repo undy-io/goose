@@ -691,6 +691,7 @@ goose acp
 **Options:**
 - **`--with-builtin <NAME>`**: Enable built-in extensions by name. Accepts a comma-separated list.
 - **`--no-platform-tools`**: Disable goose-owned platform tools such as schedule management. Client-supplied MCP tools remain available.
+- **`--delegate-profile <NAME=PATH>`**: Restrict subagent delegation to an exact named recipe. May be supplied multiple times. When present, the model can select a configured profile and provide task/context input, but cannot override its provider, model, temperature, turn limit, extensions, or working directory.
 
 :::info
 This command is automatically invoked by ACP-compatible clients and is not typically run directly by users. The client manages the lifecycle of the `goose acp` process. See [Using goose in ACP Clients](/docs/guides/acp-clients) for details.
@@ -706,6 +707,7 @@ Start goose as an Agent Client Protocol (ACP) server over HTTP and WebSocket.
 - **`--port <PORT>`**: Port to listen on. Defaults to `3284`
 - **`--with-builtin <NAME>`**: Enable built-in extensions by name. Can be passed multiple times or as a comma-separated list. Defaults to `developer` when omitted.
 - **`--no-platform-tools`**: Disable goose-owned platform tools such as schedule management. Client-supplied MCP tools remain available.
+- **`--delegate-profile <NAME=PATH>`**: Restrict subagent delegation to an exact named recipe. May be supplied multiple times.
 - **`--dangerously-unauthenticated`**: Run without ACP authentication. Use only for local trusted clients.
 
 **Usage:**
@@ -721,7 +723,26 @@ goose serve --host 0.0.0.0 --port 3284
 
 # Start with specific built-in extensions
 goose serve --with-builtin developer,memory
+
+# Offer two deployment-selected subagent profiles
+goose serve \
+  --delegate-profile survey=/etc/goose/profiles/survey.json \
+  --delegate-profile review=/etc/goose/profiles/review.json
 ```
+
+Delegation profiles must define nonempty role instructions and exact
+`settings.goose_provider`, `settings.goose_model`, and `settings.max_turns`
+values. An optional `settings.temperature` must be finite and non-negative.
+Profile-only mode resolves the bound files at startup, does not fall back to
+project recipes or the parent model, and leaves the normal flexible delegation
+behavior unchanged when no profiles are supplied. Subagents inherit the parent
+session's configured extensions. Configuring a profile automatically enables
+the profile-aware Summon extension alongside client-supplied MCP extensions;
+the `summon` extension name is reserved for that implementation while profile
+mode is active. Startup materializes the exact model
+configuration and initializes its provider without treating model-picker
+inventories as exhaustive; a remote endpoint may still reject an opaque model
+name on first use.
 
 :::warning
 `goose serve` requires `GOOSE_SERVER__SECRET_KEY` unless you pass `--dangerously-unauthenticated`. Only use `--dangerously-unauthenticated` with local trusted clients.

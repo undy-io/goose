@@ -1,5 +1,7 @@
 use crate::agents::mcp_client::GooseMcpHostInfo;
-use crate::agents::{Agent, AgentConfig, ExtensionLoadResult, GoosePlatform};
+use crate::agents::{
+    Agent, AgentConfig, DelegationProfileCatalog, ExtensionLoadResult, GoosePlatform,
+};
 use crate::config::paths::Paths;
 use crate::config::permission::PermissionManager;
 use crate::config::Config;
@@ -35,6 +37,7 @@ pub struct AgentManagerGetResult {
 pub struct AgentManager {
     sessions: Arc<RwLock<LruCache<String, Arc<Agent>>>>,
     agent_config: AgentConfig,
+    delegation_profiles: DelegationProfileCatalog,
     default_provider: Arc<RwLock<Option<Arc<dyn crate::providers::base::Provider>>>>,
     cancel_tokens: Arc<RwLock<HashMap<String, CancellationToken>>>,
     /// Per-session creation locks.  When `get_or_create_agent` misses the
@@ -50,12 +53,26 @@ pub struct AgentManager {
 
 impl AgentManager {
     pub async fn new(agent_config: AgentConfig, max_sessions: Option<usize>) -> Result<Self> {
+        Self::new_with_delegation_profiles(
+            agent_config,
+            max_sessions,
+            DelegationProfileCatalog::default(),
+        )
+        .await
+    }
+
+    pub async fn new_with_delegation_profiles(
+        agent_config: AgentConfig,
+        max_sessions: Option<usize>,
+        delegation_profiles: DelegationProfileCatalog,
+    ) -> Result<Self> {
         let capacity = NonZeroUsize::new(max_sessions.unwrap_or(DEFAULT_MAX_SESSION))
             .unwrap_or_else(|| NonZeroUsize::new(100).unwrap());
 
         let manager = Self {
             sessions: Arc::new(RwLock::new(LruCache::new(capacity))),
             agent_config,
+            delegation_profiles,
             default_provider: Arc::new(RwLock::new(None)),
             cancel_tokens: Arc::new(RwLock::new(HashMap::new())),
             creation_locks: Arc::new(Mutex::new(HashMap::new())),
@@ -211,7 +228,10 @@ impl AgentManager {
         config.mcp_host_info = runtime_context.mcp_host_info;
         config.use_login_shell_path = runtime_context.use_login_shell_path;
         config.session_name_update_tx = runtime_context.session_name_update_tx;
-        let agent = Arc::new(Agent::with_config(config));
+        let agent = Arc::new(Agent::with_config_and_delegation_profiles(
+            config,
+            self.delegation_profiles.clone(),
+        ));
         let mut extension_results = Vec::new();
 
         if let Ok(session) = self

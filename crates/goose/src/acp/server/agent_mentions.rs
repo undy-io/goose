@@ -76,6 +76,22 @@ impl GooseAcpAgent {
                 .data("Either cwd or sessionId is required"));
         };
 
+        if !self.delegation_profiles.is_empty() {
+            let agents = self
+                .delegation_profiles
+                .source_entries()
+                .into_iter()
+                .map(|source| AgentMention {
+                    mention: format!("@{}", source.name),
+                    name: source.name,
+                    description: source.description,
+                    source_type: source.source_type,
+                    source_path: Some(source.path),
+                })
+                .collect();
+            return Ok(ListAgentMentionsResponse { agents });
+        }
+
         let filesystem_sources =
             crate::agents::platform_extensions::summon::discover_filesystem_sources(&cwd);
         let mut sources = Vec::new();

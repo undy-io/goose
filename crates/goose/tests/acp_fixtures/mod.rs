@@ -368,16 +368,19 @@ pub async fn spawn_acp_server_in_process(
 
     let scheduler = (!config.disable_platform_tools)
         .then(|| Arc::new(FixtureScheduler::new()) as Arc<dyn SchedulerTrait>);
-    let agent = GooseAcpAgent::new(GooseAcpAgentOptions {
-        provider_factory,
-        builtins: config.builtins.clone(),
-        data_dir: data_root.to_path_buf(),
-        config_dir: data_root.to_path_buf(),
-        disable_session_naming: config.disable_session_naming,
-        goose_platform: GoosePlatform::GooseCli,
-        additional_source_roots: Vec::new(),
-        scheduler,
-    })
+    let agent = GooseAcpAgent::new_with_delegation_profiles(
+        GooseAcpAgentOptions {
+            provider_factory,
+            builtins: config.builtins.clone(),
+            data_dir: data_root.to_path_buf(),
+            config_dir: data_root.to_path_buf(),
+            disable_session_naming: config.disable_session_naming,
+            goose_platform: GoosePlatform::GooseCli,
+            additional_source_roots: Vec::new(),
+            scheduler,
+        },
+        config.delegation_profiles.clone(),
+    )
     .await
     .unwrap();
     let agent = Arc::new(agent);
@@ -698,6 +701,7 @@ pub struct TestConnectionConfig {
     pub current_model: String,
     pub disable_session_naming: bool,
     pub disable_platform_tools: bool,
+    pub delegation_profiles: goose::agents::DelegationProfileCatalog,
 }
 
 impl Default for TestConnectionConfig {
@@ -715,6 +719,7 @@ impl Default for TestConnectionConfig {
             current_model: TEST_MODEL.to_string(),
             disable_session_naming: true,
             disable_platform_tools: false,
+            delegation_profiles: goose::agents::DelegationProfileCatalog::default(),
         }
     }
 }

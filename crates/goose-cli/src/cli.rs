@@ -3,6 +3,7 @@ use clap::{Args, CommandFactory, Parser, Subcommand};
 use clap_complete::{generate, Shell as ClapShell};
 use clap_complete_nushell::Nushell as ClapNushell;
 use goose::agents::GoosePlatform;
+use goose::agents::{DelegationProfileBinding, DelegationProfileCatalog};
 use goose::builtin_extension::register_builtin_extensions;
 use goose::config::{Config, GooseMode};
 #[cfg(feature = "telemetry")]
@@ -844,6 +845,14 @@ enum Command {
             help = "Disable goose-owned platform tools such as schedule management"
         )]
         no_platform_tools: bool,
+
+        #[arg(
+            long = "delegate-profile",
+            value_name = "NAME=PATH",
+            action = clap::ArgAction::Append,
+            help = "Restrict delegation to an exact named recipe; may be specified multiple times"
+        )]
+        delegate_profiles: Vec<DelegationProfileBinding>,
     },
 
     /// Start ACP server over HTTP and WebSocket
@@ -882,6 +891,14 @@ enum Command {
             help = "Disable goose-owned platform tools such as schedule management"
         )]
         no_platform_tools: bool,
+
+        #[arg(
+            long = "delegate-profile",
+            value_name = "NAME=PATH",
+            action = clap::ArgAction::Append,
+            help = "Restrict delegation to an exact named recipe; may be specified multiple times"
+        )]
+        delegate_profiles: Vec<DelegationProfileBinding>,
 
         #[arg(
             long = "dangerously-unauthenticated",
@@ -1399,6 +1416,7 @@ struct ServeCommandArgs {
     platform: ServePlatform,
     builtins: Vec<String>,
     no_platform_tools: bool,
+    delegate_profiles: Vec<DelegationProfileBinding>,
     dangerously_unauthenticated: bool,
     allowed_origins: Vec<String>,
 }
@@ -1421,6 +1439,7 @@ async fn handle_serve_command(args: ServeCommandArgs) -> Result<()> {
         platform,
         builtins,
         no_platform_tools,
+        delegate_profiles,
         dangerously_unauthenticated,
         allowed_origins,
     } = args;
@@ -1443,6 +1462,7 @@ async fn handle_serve_command(args: ServeCommandArgs) -> Result<()> {
         })
         .collect();
 
+    let delegation_profiles = DelegationProfileCatalog::load(delegate_profiles)?;
     let server = AcpServer::new(AcpServerFactoryConfig {
         builtins,
         data_dir: Paths::data_dir(),
@@ -1454,7 +1474,9 @@ async fn handle_serve_command(args: ServeCommandArgs) -> Result<()> {
         server.without_platform_tools()
     } else {
         server
-    };
+    }
+    .with_delegation_profiles(delegation_profiles);
+    server.validate_configuration().await?;
     let server = Arc::new(server);
     let env_secret = std::env::var(GOOSE_SERVER_SECRET_KEY_ENV)
         .ok()
@@ -2251,7 +2273,11 @@ pub async fn cli() -> anyhow::Result<()> {
         Some(Command::Acp {
             builtins,
             no_platform_tools,
-        }) => goose::acp::server::run_with_platform_tools(builtins, !no_platform_tools).await,
+            delegate_profiles,
+        }) => {
+            let profiles = DelegationProfileCatalog::load(delegate_profiles)?;
+            goose::acp::server::run_configured(builtins, !no_platform_tools, profiles).await
+        }
         Some(Command::Serve {
             host,
             port,
@@ -2261,6 +2287,7 @@ pub async fn cli() -> anyhow::Result<()> {
             platform,
             builtins,
             no_platform_tools,
+            delegate_profiles,
             dangerously_unauthenticated,
             allowed_origins,
         }) => {
@@ -2273,6 +2300,7 @@ pub async fn cli() -> anyhow::Result<()> {
                 platform,
                 builtins,
                 no_platform_tools,
+                delegate_profiles,
                 dangerously_unauthenticated,
                 allowed_origins,
             })
@@ -2521,18 +2549,68 @@ mod tests {
         let acp = Cli::try_parse_from(["goose", "acp"]).expect("parse failed");
         match acp.command {
             Some(Command::Acp {
-                no_platform_tools, ..
-            }) => assert!(!no_platform_tools),
+                no_platform_tools,
+                delegate_profiles,
+                ..
+            }) => {
+                assert!(!no_platform_tools);
+                assert!(delegate_profiles.is_empty());
+            }
             _ => panic!("expected acp command"),
         }
 
         let serve = Cli::try_parse_from(["goose", "serve"]).expect("parse failed");
         match serve.command {
             Some(Command::Serve {
-                no_platform_tools, ..
-            }) => assert!(!no_platform_tools),
+                no_platform_tools,
+                delegate_profiles,
+                ..
+            }) => {
+                assert!(!no_platform_tools);
+                assert!(delegate_profiles.is_empty());
+            }
             _ => panic!("expected serve command"),
         }
+    }
+
+    #[test]
+    fn acp_and_serve_accept_exact_delegation_profiles() {
+        for command in ["acp", "serve"] {
+            let cli = Cli::try_parse_from([
+                "goose",
+                command,
+                "--delegate-profile",
+                "survey=/profiles/survey.json",
+                "--delegate-profile",
+                "review=/profiles/review.yaml",
+            ])
+            .expect("parse failed");
+
+            let profiles = match cli.command {
+                Some(Command::Acp {
+                    delegate_profiles, ..
+                })
+                | Some(Command::Serve {
+                    delegate_profiles, ..
+                }) => delegate_profiles,
+                _ => panic!("expected ACP transport command"),
+            };
+            assert_eq!(profiles.len(), 2);
+            assert_eq!(profiles[0].name(), "survey");
+            assert_eq!(
+                profiles[0].path(),
+                std::path::Path::new("/profiles/survey.json")
+            );
+            assert_eq!(profiles[1].name(), "review");
+        }
+    }
+
+    #[test]
+    fn delegation_profile_binding_requires_name_path_syntax() {
+        let error = Cli::try_parse_from(["goose", "acp", "--delegate-profile", "missing-path"])
+            .err()
+            .expect("malformed delegation profile unexpectedly parsed");
+        assert!(error.to_string().contains("NAME=PATH"));
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use crate::acp::server::{AcpProviderFactory, GooseAcpAgent, GooseAcpAgentOptions};
+use crate::agents::delegation_profile::DelegationProfileCatalog;
 use crate::agents::GoosePlatform;
 use crate::scheduler_trait::SchedulerTrait;
 use crate::session::SessionManager;
@@ -20,6 +21,8 @@ pub struct AcpServer {
     config: AcpServerFactoryConfig,
     scheduler: OnceCell<Arc<dyn SchedulerTrait>>,
     platform_tools_enabled: bool,
+    delegation_profiles: DelegationProfileCatalog,
+    profile_validation: OnceCell<()>,
 }
 
 impl AcpServer {
@@ -28,11 +31,19 @@ impl AcpServer {
             config,
             scheduler: OnceCell::new(),
             platform_tools_enabled: true,
+            delegation_profiles: DelegationProfileCatalog::default(),
+            profile_validation: OnceCell::new(),
         }
     }
 
     pub fn without_platform_tools(mut self) -> Self {
         self.platform_tools_enabled = false;
+        self
+    }
+
+    pub fn with_delegation_profiles(mut self, profiles: DelegationProfileCatalog) -> Self {
+        self.delegation_profiles = profiles;
+        self.profile_validation = OnceCell::new();
         self
     }
 
@@ -59,9 +70,17 @@ impl AcpServer {
         self.scheduler().await.map(Some)
     }
 
+    pub async fn validate_configuration(&self) -> Result<()> {
+        self.profile_validation
+            .get_or_try_init(|| self.delegation_profiles.validate_provider_configuration())
+            .await
+            .map(|_| ())
+    }
+
     pub async fn create_agent(&self) -> Result<Arc<GooseAcpAgent>> {
         let config = crate::config::Config::global();
         let disable_session_naming = config.get_goose_disable_session_naming().unwrap_or(false);
+        self.validate_configuration().await?;
         let scheduler = self.configured_scheduler().await?;
 
         let provider_factory: AcpProviderFactory =
@@ -81,16 +100,19 @@ impl AcpServer {
                 })
             });
 
-        let agent = GooseAcpAgent::new(GooseAcpAgentOptions {
-            provider_factory,
-            builtins: self.config.builtins.clone(),
-            data_dir: self.config.data_dir.clone(),
-            config_dir: self.config.config_dir.clone(),
-            disable_session_naming,
-            goose_platform: self.config.goose_platform.clone(),
-            additional_source_roots: self.config.additional_source_roots.clone(),
-            scheduler,
-        })
+        let agent = GooseAcpAgent::new_with_delegation_profiles(
+            GooseAcpAgentOptions {
+                provider_factory,
+                builtins: self.config.builtins.clone(),
+                data_dir: self.config.data_dir.clone(),
+                config_dir: self.config.config_dir.clone(),
+                disable_session_naming,
+                goose_platform: self.config.goose_platform.clone(),
+                additional_source_roots: self.config.additional_source_roots.clone(),
+                scheduler,
+            },
+            self.delegation_profiles.clone(),
+        )
         .await?;
         info!("Created new ACP agent");
 
@@ -101,6 +123,7 @@ impl AcpServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn test_server(data_dir: std::path::PathBuf) -> AcpServer {
         AcpServer::new(AcpServerFactoryConfig {
@@ -127,6 +150,39 @@ mod tests {
         let server = test_server(data_dir.path().to_path_buf()).without_platform_tools();
 
         assert!(server.configured_scheduler().await.unwrap().is_none());
+        assert!(server.scheduler.get().is_none());
+    }
+
+    #[tokio::test]
+    async fn invalid_profile_configuration_fails_before_scheduler_initialization() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let profile_path = data_dir.path().join("invalid-provider.yaml");
+        fs::write(
+            &profile_path,
+            r#"version: 1.0.0
+title: Survey
+description: Test profile
+instructions: Survey carefully.
+settings:
+  goose_provider: definitely-not-a-provider
+  goose_model: deployment-specific-model
+  max_turns: 4
+"#,
+        )
+        .unwrap();
+        let binding = format!("survey={}", profile_path.display())
+            .parse()
+            .unwrap();
+        let profiles = DelegationProfileCatalog::load(vec![binding]).unwrap();
+        let server = test_server(data_dir.path().to_path_buf()).with_delegation_profiles(profiles);
+
+        let error = server
+            .create_agent()
+            .await
+            .err()
+            .expect("unknown provider unexpectedly passed startup validation");
+
+        assert!(error.to_string().contains("definitely-not-a-provider"));
         assert!(server.scheduler.get().is_none());
     }
 }
