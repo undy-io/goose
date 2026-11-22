@@ -25,9 +25,24 @@ pub struct ApiClient {
     auth: AuthMethod,
     default_headers: HeaderMap,
     default_query: Vec<(String, String)>,
-    timeout: Duration,
+    timeout: RequestTimeout,
     tls_config: Option<TlsConfig>,
     request_builder: Option<RequestBuilderDecorator>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RequestTimeout {
+    Total(Duration),
+    Idle(Duration),
+}
+
+impl RequestTimeout {
+    fn apply(self, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+        match self {
+            Self::Total(timeout) => builder.timeout(timeout),
+            Self::Idle(timeout) => builder.connect_timeout(timeout).read_timeout(timeout),
+        }
+    }
 }
 
 pub enum AuthMethod {
@@ -251,7 +266,27 @@ impl ApiClient {
         timeout: Duration,
         tls_config: Option<TlsConfig>,
     ) -> Result<Self> {
-        let mut client_builder = Client::builder().timeout(timeout);
+        Self::with_timeout_policy(host, auth, RequestTimeout::Total(timeout), tls_config)
+    }
+
+    /// Bound connection setup and response inactivity while allowing an active
+    /// streaming response to continue beyond the timeout interval.
+    pub fn with_idle_timeout_and_tls(
+        host: String,
+        auth: AuthMethod,
+        timeout: Duration,
+        tls_config: Option<TlsConfig>,
+    ) -> Result<Self> {
+        Self::with_timeout_policy(host, auth, RequestTimeout::Idle(timeout), tls_config)
+    }
+
+    fn with_timeout_policy(
+        host: String,
+        auth: AuthMethod,
+        timeout: RequestTimeout,
+        tls_config: Option<TlsConfig>,
+    ) -> Result<Self> {
+        let mut client_builder = timeout.apply(Client::builder());
 
         if let Some(ref config) = tls_config {
             client_builder = Self::configure_tls(client_builder, config)?;
@@ -276,8 +311,9 @@ impl ApiClient {
     }
 
     fn rebuild_client(&mut self) -> Result<()> {
-        let mut client_builder = Client::builder()
-            .timeout(self.timeout)
+        let mut client_builder = self
+            .timeout
+            .apply(Client::builder())
             .default_headers(self.default_headers.clone());
 
         // Configure TLS if needed

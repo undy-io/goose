@@ -49,7 +49,13 @@ These variables are needed when using custom endpoints, enterprise deployments, 
 | `GOOSE_PROVIDER__TYPE` | The specific type/implementation of the provider | [See available providers](/docs/getting-started/providers#available-providers) | Derived from GOOSE_PROVIDER |
 | `GOOSE_PROVIDER__HOST` | Custom API endpoint for the provider | URL (e.g., "https://api.openai.com") | Provider-specific default |
 | `GOOSE_PROVIDER__API_KEY` | Authentication key for the provider | API key string | None |
+| `OPENAI_TIMEOUT` | Limits connection setup and each wait for response data for the OpenAI provider, including compatible endpoints. Active streams may run longer than this interval. | Integer (seconds) | 600 |
 | `GEMINI3_THINKING_LEVEL` | Sets the [thinking level](/docs/getting-started/providers#gemini-3-thinking-levels) for Gemini 3 models globally | `low`, `high` | `low` |
+
+The OpenAI-compatible provider uses an inactivity timeout rather than a total
+generation deadline. Received response bytes, including streaming heartbeat
+traffic, count as activity. Declarative OpenAI-compatible providers apply the
+same behavior to their `timeout_seconds` setting.
 
 **Examples**
 
