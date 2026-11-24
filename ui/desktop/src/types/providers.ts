@@ -13,7 +13,9 @@ export type ConfigKey = {
 };
 
 export type ModelInfo = {
-  context_limit: number;
+  cache_read_token_cost?: number | null;
+  cache_write_token_cost?: number | null;
+  context_limit?: number | null;
   currency?: string | null;
   input_token_cost?: number | null;
   name: string;
@@ -28,19 +30,25 @@ export type ProviderMetadata = {
   default_model: string;
   description: string;
   display_name: string;
-  fast_model?: string | null;
   known_models: ModelInfo[];
   model_doc_link: string;
-  model_selection_hint?: string | null;
   name: string;
   setup_steps?: string[];
 };
 
 export type ProviderDetails = {
   is_configured: boolean;
+  is_available: boolean;
+  is_refreshing?: boolean;
+  last_refresh_error?: string | null;
+  supports_refresh?: boolean;
+  visible_in_setup: boolean;
+  deprecated: boolean;
+  replacement?: string | null;
   metadata: ProviderMetadata;
   name: string;
   provider_type: ProviderType;
+  uses_acp: boolean;
   saved_model?: string | null;
 };
 
@@ -54,6 +62,7 @@ export type UpdateCustomProviderRequest = {
   headers?: Record<string, string> | null;
   models: string[];
   preserves_thinking?: boolean | null;
-  requires_auth?: boolean;
+  requires_auth: boolean;
   supports_streaming?: boolean | null;
+  toolshim: boolean;
 };

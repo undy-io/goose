@@ -1,7 +1,10 @@
-use crate::acp::server::{AcpProviderFactory, GooseAcpAgent, GooseAcpAgentOptions};
-use crate::agents::delegation_profile::DelegationProfileCatalog;
-use crate::agents::GoosePlatform;
-use crate::scheduler_trait::SchedulerTrait;
+use crate::acp::server::{
+    acp_services_config, AcpBuiltinSelection, AcpConnection, AcpConnectionOptions,
+    AcpProviderFactory, LiveVoiceService,
+};
+use crate::agents::StateMachineServices;
+use crate::agents::{DelegationProfileCatalog, GoosePlatform};
+use crate::config::paths::Paths;
 use crate::session::SessionManager;
 use crate::source_roots::SourceRoot;
 use anyhow::Result;
@@ -10,29 +13,36 @@ use tokio::sync::OnceCell;
 use tracing::info;
 
 pub struct AcpServerFactoryConfig {
-    pub builtins: Vec<String>,
-    pub data_dir: std::path::PathBuf,
+    pub builtins: AcpBuiltinSelection,
     pub config_dir: std::path::PathBuf,
     pub goose_platform: GoosePlatform,
     pub additional_source_roots: Vec<SourceRoot>,
+    /// When set, new sessions use this host-controlled working directory
+    /// instead of the `cwd` the connecting client sends. Used by roaming, where
+    /// the connector's absolute path is meaningless on the host machine.
+    pub session_cwd: Option<std::path::PathBuf>,
+    pub enable_scheduler: bool,
 }
 
 pub struct AcpServer {
     config: AcpServerFactoryConfig,
-    scheduler: OnceCell<Arc<dyn SchedulerTrait>>,
     platform_tools_enabled: bool,
     delegation_profiles: DelegationProfileCatalog,
-    profile_validation: OnceCell<()>,
+    data_dir: std::path::PathBuf,
+    services: OnceCell<Arc<StateMachineServices>>,
+    live_voice: std::sync::OnceLock<Arc<LiveVoiceService>>,
 }
 
 impl AcpServer {
     pub fn new(config: AcpServerFactoryConfig) -> Self {
+        let data_dir = Paths::data_dir();
         Self {
             config,
-            scheduler: OnceCell::new(),
             platform_tools_enabled: true,
             delegation_profiles: DelegationProfileCatalog::default(),
-            profile_validation: OnceCell::new(),
+            data_dir,
+            services: OnceCell::new(),
+            live_voice: std::sync::OnceLock::new(),
         }
     }
 
@@ -43,146 +53,225 @@ impl AcpServer {
 
     pub fn with_delegation_profiles(mut self, profiles: DelegationProfileCatalog) -> Self {
         self.delegation_profiles = profiles;
-        self.profile_validation = OnceCell::new();
         self
     }
 
-    async fn scheduler(&self) -> Result<Arc<dyn SchedulerTrait>> {
-        let data_dir = self.config.data_dir.clone();
-        self.scheduler
-            .get_or_try_init(|| async move {
-                let session_manager = Arc::new(SessionManager::new(data_dir.clone()));
-                let schedule_file_path = data_dir.join("schedule.json");
-                let scheduler =
-                    crate::scheduler::Scheduler::new(schedule_file_path, session_manager)
-                        .await
-                        .map(|scheduler| scheduler as Arc<dyn SchedulerTrait>)?;
-                Ok(scheduler)
+    /// Builds the services, and with them the scheduler, before any client connects, so
+    /// a headless `goose serve` runs scheduled jobs; on failure the first connection retries.
+    pub async fn start_scheduler(&self) -> Result<()> {
+        self.services().await.map(|_| ())
+    }
+
+    async fn services(&self) -> Result<Arc<StateMachineServices>> {
+        self.services
+            .get_or_try_init(|| async {
+                self.delegation_profiles
+                    .validate_provider_configuration()
+                    .await?;
+                let session_manager = Arc::new(SessionManager::new(self.data_dir.clone()));
+                #[cfg(feature = "scheduler")]
+                let scheduler: Option<
+                    Arc<dyn crate::scheduler_trait::SchedulerTrait>,
+                > = if self.config.enable_scheduler {
+                    Some(
+                        crate::scheduler::Scheduler::new(
+                            self.data_dir.join("schedule.json"),
+                            session_manager.clone(),
+                        )
+                        .await?,
+                    )
+                } else {
+                    None
+                };
+                #[cfg(not(feature = "scheduler"))]
+                let scheduler = None;
+                let config = acp_services_config(
+                    session_manager,
+                    self.config.config_dir.clone(),
+                    crate::config::Config::global()
+                        .get_goose_disable_session_naming()
+                        .unwrap_or(false),
+                    self.config.goose_platform.clone(),
+                );
+                anyhow::Ok(StateMachineServices::with_config(
+                    crate::agents::StateMachineServicesConfig {
+                        scheduler_service: scheduler,
+                        delegation_profiles: self.delegation_profiles.clone(),
+                        ..config
+                    },
+                ))
             })
             .await
             .cloned()
     }
 
-    async fn configured_scheduler(&self) -> Result<Option<Arc<dyn SchedulerTrait>>> {
-        if !self.platform_tools_enabled {
-            return Ok(None);
-        }
-        self.scheduler().await.map(Some)
-    }
-
-    pub async fn validate_configuration(&self) -> Result<()> {
-        self.profile_validation
-            .get_or_try_init(|| self.delegation_profiles.validate_provider_configuration())
+    pub async fn create_connection(&self) -> Result<Arc<AcpConnection>> {
+        self.create_connection_with_session_cwd(self.config.session_cwd.clone())
             .await
-            .map(|_| ())
     }
 
-    pub async fn create_agent(&self) -> Result<Arc<GooseAcpAgent>> {
-        let config = crate::config::Config::global();
-        let disable_session_naming = config.get_goose_disable_session_naming().unwrap_or(false);
-        self.validate_configuration().await?;
-        let scheduler = self.configured_scheduler().await?;
+    /// Create an agent whose sessions use `session_cwd` instead of this
+    /// server's configured default. Used by the roaming bridge on `goose
+    /// serve --roam`: the serve-wide server keeps `session_cwd: None` for
+    /// local ACP clients whose paths are real on this machine, while each
+    /// roaming connection gets a host-controlled working directory (the
+    /// connector's absolute path is meaningless here).
+    pub async fn create_connection_with_session_cwd(
+        &self,
+        session_cwd: Option<std::path::PathBuf>,
+    ) -> Result<Arc<AcpConnection>> {
+        let services = self.services().await?;
 
-        let provider_factory: AcpProviderFactory =
-            Arc::new(move |provider_name, extensions, working_dir| {
-                Box::pin(async move {
-                    match working_dir {
-                        Some(working_dir) => {
-                            crate::providers::create_with_working_dir(
-                                &provider_name,
-                                extensions,
-                                working_dir,
-                            )
-                            .await
-                        }
-                        None => crate::providers::create(&provider_name, extensions).await,
-                    }
-                })
-            });
+        let provider_factory: AcpProviderFactory = Arc::new(|provider_name| {
+            Box::pin(async move {
+                crate::providers::create_with_default_model(&provider_name, Vec::new()).await
+            })
+        });
 
-        let agent = GooseAcpAgent::new_with_delegation_profiles(
-            GooseAcpAgentOptions {
-                provider_factory,
-                builtins: self.config.builtins.clone(),
-                data_dir: self.config.data_dir.clone(),
-                config_dir: self.config.config_dir.clone(),
-                disable_session_naming,
-                goose_platform: self.config.goose_platform.clone(),
-                additional_source_roots: self.config.additional_source_roots.clone(),
-                scheduler,
-            },
-            self.delegation_profiles.clone(),
-        )
+        let connection = AcpConnection::new(AcpConnectionOptions {
+            provider_factory,
+            builtin_selection: self.config.builtins.clone(),
+            platform_tools_enabled: self.platform_tools_enabled,
+            config_dir: self.config.config_dir.clone(),
+            additional_source_roots: self.config.additional_source_roots.clone(),
+            session_cwd,
+            live_voice: Arc::clone(self.live_voice.get_or_init(|| {
+                Arc::new(LiveVoiceService::from_config(services.runtime.runs.clone()))
+            })),
+            services,
+        })
         .await?;
         info!("Created new ACP agent");
 
-        Ok(Arc::new(agent))
+        Ok(Arc::new(connection))
+    }
+
+    #[cfg(all(test, feature = "scheduler"))]
+    pub(crate) fn new_for_test(
+        config: AcpServerFactoryConfig,
+        data_dir: std::path::PathBuf,
+    ) -> Self {
+        Self {
+            config,
+            platform_tools_enabled: true,
+            delegation_profiles: DelegationProfileCatalog::default(),
+            data_dir,
+            services: OnceCell::new(),
+            live_voice: std::sync::OnceLock::new(),
+        }
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "scheduler"))]
 mod tests {
     use super::*;
-    use std::fs;
 
-    fn test_server(data_dir: std::path::PathBuf) -> AcpServer {
-        AcpServer::new(AcpServerFactoryConfig {
-            builtins: Vec::new(),
-            config_dir: data_dir.join("config"),
+    fn server(data_dir: std::path::PathBuf, enable_scheduler: bool) -> AcpServer {
+        AcpServer::new_for_test(
+            AcpServerFactoryConfig {
+                builtins: AcpBuiltinSelection::default(),
+                config_dir: data_dir.clone(),
+                goose_platform: GoosePlatform::GooseCli,
+                additional_source_roots: Vec::new(),
+                session_cwd: None,
+                enable_scheduler,
+            },
             data_dir,
-            goose_platform: GoosePlatform::GooseCli,
-            additional_source_roots: Vec::new(),
-        })
-    }
-
-    #[tokio::test]
-    async fn platform_tools_are_enabled_by_default() {
-        let data_dir = tempfile::tempdir().unwrap();
-        let server = test_server(data_dir.path().to_path_buf());
-
-        assert!(server.configured_scheduler().await.unwrap().is_some());
-        assert!(server.scheduler.get().is_some());
-    }
-
-    #[tokio::test]
-    async fn disabling_platform_tools_does_not_initialize_the_scheduler() {
-        let data_dir = tempfile::tempdir().unwrap();
-        let server = test_server(data_dir.path().to_path_buf()).without_platform_tools();
-
-        assert!(server.configured_scheduler().await.unwrap().is_none());
-        assert!(server.scheduler.get().is_none());
-    }
-
-    #[tokio::test]
-    async fn invalid_profile_configuration_fails_before_scheduler_initialization() {
-        let data_dir = tempfile::tempdir().unwrap();
-        let profile_path = data_dir.path().join("invalid-provider.yaml");
-        fs::write(
-            &profile_path,
-            r#"version: 1.0.0
-title: Survey
-description: Test profile
-instructions: Survey carefully.
-settings:
-  goose_provider: definitely-not-a-provider
-  goose_model: deployment-specific-model
-  max_turns: 4
-"#,
         )
-        .unwrap();
-        let binding = format!("survey={}", profile_path.display())
-            .parse()
-            .unwrap();
-        let profiles = DelegationProfileCatalog::load(vec![binding]).unwrap();
-        let server = test_server(data_dir.path().to_path_buf()).with_delegation_profiles(profiles);
+    }
 
-        let error = server
-            .create_agent()
+    #[tokio::test]
+    async fn disabled_server_does_not_construct_scheduler() {
+        let root = tempfile::tempdir().unwrap();
+        let server = server(root.path().to_path_buf(), false);
+
+        let services = server.services().await.unwrap();
+        assert!(services.scheduler.is_none());
+        assert!(!root.path().join("schedule.json").exists());
+    }
+
+    #[tokio::test]
+    async fn automatic_server_constructs_scheduler() {
+        let root = tempfile::tempdir().unwrap();
+        let server = server(root.path().to_path_buf(), true);
+
+        let services = server.services().await.unwrap();
+        assert!(services.scheduler.is_some());
+    }
+
+    #[tokio::test]
+    async fn connections_to_one_server_share_its_services() {
+        let root = tempfile::tempdir().unwrap();
+        let server = server(root.path().to_path_buf(), false);
+
+        let a = server.create_connection().await.unwrap();
+        let b = server.create_connection().await.unwrap();
+
+        assert!(Arc::ptr_eq(a.services(), b.services()));
+    }
+
+    #[tokio::test]
+    async fn a_steer_on_another_connection_finds_the_run() {
+        let root = tempfile::tempdir().unwrap();
+        let server = server(root.path().to_path_buf(), false);
+
+        let running = server.create_connection().await.unwrap();
+        let steering = server.create_connection().await.unwrap();
+
+        running
+            .test_start_active_run("session-1", "run-1".to_string())
             .await
-            .err()
-            .expect("unknown provider unexpectedly passed startup validation");
+            .unwrap();
 
-        assert!(error.to_string().contains("definitely-not-a-provider"));
-        assert!(server.scheduler.get().is_none());
+        let run_id = steering
+            .test_require_active_run("session-1", "run-1")
+            .await
+            .unwrap();
+
+        assert_eq!(run_id, "run-1");
+    }
+
+    #[tokio::test]
+    async fn dropping_a_prompt_future_releases_the_shared_run() {
+        let root = tempfile::tempdir().unwrap();
+        let server = server(root.path().to_path_buf(), false);
+
+        let running = server.create_connection().await.unwrap();
+        running
+            .test_start_active_run("session-1", "run-1".to_string())
+            .await
+            .unwrap();
+
+        running.test_drop_active_run_guard("session-1", "run-1");
+        tokio::task::yield_now().await;
+
+        let second = server.create_connection().await.unwrap();
+        assert!(
+            second
+                .test_require_active_run("session-1", "run-1")
+                .await
+                .is_err(),
+            "a dropped prompt future must release its run so later \
+             connections are not permanently locked out of the session"
+        );
+    }
+
+    #[tokio::test]
+    async fn start_scheduler_initializes_before_any_client_connects() {
+        let root = tempfile::tempdir().unwrap();
+        let server = server(root.path().to_path_buf(), true);
+
+        assert!(!server.services.initialized());
+        server.start_scheduler().await.unwrap();
+        assert!(server.services.initialized());
+    }
+
+    #[tokio::test]
+    async fn start_scheduler_is_idempotent() {
+        let root = tempfile::tempdir().unwrap();
+        let server = server(root.path().to_path_buf(), true);
+
+        server.start_scheduler().await.unwrap();
+        server.start_scheduler().await.unwrap();
     }
 }

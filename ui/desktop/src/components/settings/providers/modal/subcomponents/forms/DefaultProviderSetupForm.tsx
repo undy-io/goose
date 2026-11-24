@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState, useCallback } from 'react';
 import { Input } from '../../../../../ui/input';
 import { acpReadProviderConfig } from '../../../../../../acp/providers';
+import { isMaskedConfigValue, type MaskedConfigValue } from '../../../../../../acp/config';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '../../../../../ui/collapsible';
 import type { ConfigKey, ProviderDetails } from '../../../../../../types/providers';
 import { configLabels, configPlaceholders } from '../../../../../../utils/configUtils';
@@ -51,7 +52,7 @@ const i18n = defineMessages({
 
 type ValidationErrors = Record<string, string>;
 
-type ConfigValue = string | { maskedValue: string };
+type ConfigValue = string | MaskedConfigValue;
 export interface ConfigInput {
   serverValue?: ConfigValue;
   value?: string;
@@ -102,10 +103,13 @@ export default function DefaultProviderSetupForm({
       const values: { [k: string]: ConfigInput } = {};
 
       let fields: Awaited<ReturnType<typeof acpReadProviderConfig>> = [];
+      let readFailed = false;
       try {
         fields = await acpReadProviderConfig(provider.name);
       } catch {
-        // Provider may not be in the registry yet; fall back to defaults below.
+        // A failed read cannot be distinguished from "nothing is stored", so
+        // seeding defaults here would submit them over values already on disk.
+        readFailed = true;
       }
       const fieldByKey = new Map(fields.map((field) => [field.key, field]));
 
@@ -119,7 +123,7 @@ export default function DefaultProviderSetupForm({
             ? { maskedValue: field.value }
             : field.value;
           values[parameter.name] = { serverValue };
-        } else if (parameter.default !== undefined && parameter.default !== null) {
+        } else if (!readFailed && parameter.default !== undefined && parameter.default !== null) {
           values[parameter.name] = { value: parameter.default };
         }
       }
@@ -141,7 +145,7 @@ export default function DefaultProviderSetupForm({
   const getPlaceholder = (parameter: ConfigKey): string => {
     if (parameter.secret) {
       const serverValue = configValues[parameter.name]?.serverValue;
-      if (typeof serverValue === 'object' && 'maskedValue' in serverValue) {
+      if (isMaskedConfigValue(serverValue)) {
         return serverValue.maskedValue;
       }
     }

@@ -189,17 +189,6 @@
     "environmentVariables": []
   },
   {
-    "id": "council-of-mine",
-    "name": "Council of Mine",
-    "description": "LLM council debate with 9 distinct personas for decision-making",
-    "command": "uvx --from git+https://github.com/block/mcp-council-of-mine mcp_council_of_mine",
-    "link": "https://github.com/block/mcp-council-of-mine",
-    "installation_notes": "Requires uv to be installed (https://github.com/astral-sh/uv). Installs via uvx from GitHub.",
-    "is_builtin": false,
-    "endorsed": true,
-    "environmentVariables": []
-  },
-  {
     "id": "datahub-mcp",
     "name": "DataHub",
     "description": "Data discovery and metadata platform for exploring datasets, lineage, and queries",
@@ -322,6 +311,18 @@
     "endorsed": true,
     "type": "streamable-http",
     "environmentVariables": []
+  },
+  {
+    "id": "glif",
+    "name": "Glif",
+    "description": "Generate images, video, and audio with Glif's media-generation agent",
+    "url": "https://glif.app/api/mcp",
+    "link": "https://glif.app/mcp",
+    "installation_notes": "Hosted remote server. Sign in with your Glif account via OAuth on first connect.",
+    "is_builtin": false,
+    "endorsed": false,
+    "environmentVariables": [],
+    "type": "streamable-http"
   },
   {
     "id": "github-mcp",
@@ -555,6 +556,17 @@
     "environmentVariables": []
   },
   {
+    "id": "pngmeta",
+    "name": "PNG Metadata",
+    "description": "Read and write PNG metadata (tEXt, iTXt, zTXt chunks and XMP)",
+    "command": "uvx --from pngmeta[mcp] pngmeta-mcp",
+    "link": "https://github.com/james-see/pngmeta",
+    "installation_notes": "Install using uvx. Requires pngmeta[mcp] extra.",
+    "is_builtin": false,
+    "endorsed": false,
+    "environmentVariables": []
+  },
+  {
     "id": "playwright",
     "name": "Playwright",
     "description": "Interact with web pages through structured accessibility snapshots using Playwright",
@@ -622,18 +634,6 @@
     "installation_notes": "Install using npx package manager.",
     "is_builtin": false,
     "endorsed": false,
-    "environmentVariables": []
-  },
-  {
-    "id": "rube-mcp",
-    "name": "Rube",
-    "description": "Connect with 500+ apps like Slack, Gmail, Notion and more through unified integrations",
-    "type": "streamable-http",
-    "url": "https://rube.app/mcp",
-    "link": "https://rube.app",
-    "installation_notes": "Streamable HTTP extension with OAuth browser authentication to your Rube account.",
-    "is_builtin": false,
-    "endorsed": true,
     "environmentVariables": []
   },
   {

@@ -302,10 +302,6 @@ export GOOSE_CLI_MIN_PRIORITY=0.2  # Reduce verbose output
 ### Advanced Configuration
 
 ```bash
-# For complex workflows requiring dedicated planning
-export GOOSE_PLANNER_PROVIDER=openai
-export GOOSE_PLANNER_MODEL=gpt-4o
-
 # Security and permissions
 export GOOSE_ALLOWLIST=https://company.com/allowed-extensions.json
 ```
@@ -323,4 +319,4 @@ Whether you're looking to streamline your CI/CD pipelines, automate server maint
 3. **Test in a safe environment** before deploying to production
 4. **Integrate with your existing workflows** and watch your productivity soar
 
-Connect with us on our [Discord community](https://discord.gg/goose-oss) to share your headless mode success stories, ask questions, and collaborate with other developers who want to push the boundaries of AI automation.
+Connect with us on our [Discord community](https://discord.gg/n8R5VaWDAn) to share your headless mode success stories, ask questions, and collaborate with other developers who want to push the boundaries of AI automation.

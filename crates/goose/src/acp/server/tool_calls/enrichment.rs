@@ -1,5 +1,5 @@
 use crate::acp::tool_call_notifier::ToolCallNotifier;
-use crate::agents::Agent;
+use crate::agents::StateMachineServices;
 use crate::conversation::message::{ToolChainSummary, ToolRequest};
 use crate::session::SessionManager;
 use crate::tool_call_labels::{generate_tool_chain_summary, generate_tool_title};
@@ -32,25 +32,22 @@ fn build_chain_summary_update(
 }
 
 pub(crate) fn spawn_tool_title_enrichment(
-    agent: &Arc<Agent>,
+    services: &Arc<StateMachineServices>,
     tool_call_notifier: ToolCallNotifier,
     session_manager: &Arc<SessionManager>,
     session_id: &str,
-    message_id: Option<&str>,
     tool_request: &ToolRequest,
 ) {
-    let agent = agent.clone();
+    let services = services.clone();
     let session_manager = session_manager.clone();
     let session_id = session_id.to_string();
-    let message_id = message_id.map(str::to_string);
     let tool_request = tool_request.clone();
 
     spawn(async move {
         if let Some(title) = generate_tool_title(
-            agent.as_ref(),
+            services.as_ref(),
             session_manager.as_ref(),
             &session_id,
-            message_id.as_deref(),
             &tool_request,
         )
         .await
@@ -64,28 +61,24 @@ pub(crate) fn spawn_tool_title_enrichment(
 }
 
 pub(crate) fn spawn_chain_summary_enrichment(
-    agent: &Arc<Agent>,
+    services: &Arc<StateMachineServices>,
     session_id: &SessionId,
     tool_call_notifier: ToolCallNotifier,
     session_manager: &Arc<SessionManager>,
     chain: ReadyToolChain,
 ) {
-    let agent = agent.clone();
+    let services = services.clone();
     let session_id = session_id.clone();
     let session_manager = session_manager.clone();
 
     spawn(async move {
-        let ReadyToolChain {
-            message_id,
-            tool_requests,
-        } = chain;
+        let ReadyToolChain { tool_requests } = chain;
         let first_tool_call_id = tool_requests[0].id.clone();
 
         let Some(summary) = generate_tool_chain_summary(
-            agent.as_ref(),
+            services.as_ref(),
             session_manager.as_ref(),
             &session_id.0,
-            &message_id,
             &tool_requests,
         )
         .await

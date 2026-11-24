@@ -98,6 +98,23 @@ materializes each exact model configuration and initializes its provider; it
 does not treat model-discovery catalogs as exhaustive or substitute a fallback
 model. A remote endpoint may still reject an opaque model name on first use.
 
+The delegate call returns a native child-session identity. Before the parent's
+next inference, pending siblings run concurrently and the parent waits for their
+results. Nested delegation is unavailable; native approvals and forms still reach
+the ACP client. Profile requests accept only `source`, `instructions` and optional
+`context`; explicit resume and configuration overrides are rejected.
+
+Children persist their effective configuration. Editing a profile does not
+rewrite an existing child. Loading a session in explicit tool or profile mode
+does not start inference or execute pending tools. A later explicit parent prompt
+may continue an already authorized pending child using its stored configuration.
+
+Child tool requests are forwarded through the native event stream as transient
+`subagent_tool_request` activity, correlated to the completed parent delegate
+call when native history supplies that relationship. Activity observes a request,
+not its success, and does not reopen the parent call or change its conversation.
+Final outcomes remain authoritative; cancellation may omit transient activity.
+
 ## Important Considerations
 
 ### Licensing
@@ -332,7 +349,14 @@ export GOOSE_BUNDLE_NAME="InsightStream-goose"
 
 goose provides two ACP transport options for building custom clients:
 
-Hosts that supply their complete tool surface through client-provided MCP servers can disable goose-owned platform tools with `--no-platform-tools`. This removes tools such as schedule management without affecting MCP servers attached by the client. Built-in extensions remain controlled separately with `--with-builtin`.
+Hosts that supply their tool surface can use `--no-platform-tools` to select
+only explicitly requested builtins and client-provided MCP servers instead of
+implicit defaults, configured extensions or plugin discovery. This selection
+applies to both new and explicitly loaded sessions. Use `--with-builtin` for
+explicit builtin selections. Non-null request `enabledExtensions` and parent
+recipe extension fields are rejected, including empty lists. Sessions must be
+explicitly created or loaded before activation; session forking is unavailable
+in this mode.
 
 ### Option 1: ACP HTTP/WebSocket (`goose serve`)
 
@@ -342,7 +366,7 @@ Use `goose serve` for process-separated integrations such as web apps, desktop s
 # Start the server
 GOOSE_SERVER__SECRET_KEY='a-long-random-secret' goose serve
 
-# Disable goose-owned platform tools
+# Disable implicit extension selection
 GOOSE_SERVER__SECRET_KEY='a-long-random-secret' goose serve --no-platform-tools
 
 # ACP endpoint available at http://localhost:3284/acp
@@ -356,7 +380,7 @@ ws://localhost:3284/acp?token=a-long-random-secret
 
 For browser clients served from a non-loopback origin, pass the exact UI origin with `--allowed-origin`. When you pass `--allowed-origin`, it replaces the default loopback origin allowlist, so include every origin the client needs.
 
-For the ACP protocol and client flow, see [Agent Client Protocol clients](documentation/docs/guides/acp-clients.md).
+For the ACP protocol and client flow, see [Use goose as an ACP agent](documentation/docs/gdk/acp/index.md).
 
 ### Option 2: Agent Client Protocol (ACP) over stdio
 
@@ -374,7 +398,7 @@ ACP provides:
 # Run goose as an ACP server on stdio
 goose acp --with-builtin developer,memory
 
-# Expose client-provided MCP tools without goose-owned platform tools
+# Expose client-provided MCP tools without implicit extensions
 goose acp --no-platform-tools
 
 # Or programmatically
@@ -707,19 +731,18 @@ prompt: |
   3. Synthesize findings from both subagents into a unified report.
 ```
 
-#### Parallel Subagent Execution
+#### Multiple Subagents
 
-Use `async: true` to run delegates in parallel, then collect each result with `load(source: "<task_id>")`:
+Issue several `delegate` calls in one response; each returns its subagent's result when it finishes:
 
 ```yaml
 prompt: |
-  Run these analyses in parallel:
+  Run these analyses:
   
-  delegate(instructions: "Count lines of code by language", async: true)
-  delegate(instructions: "Find all TODO comments", async: true)
-  delegate(instructions: "List external dependencies", async: true)
+  delegate(instructions: "Count lines of code by language")
+  delegate(instructions: "Find all TODO comments")
+  delegate(instructions: "List external dependencies")
   
-  Use load(source: "<task_id>") for each returned task id.
   Then combine the results into a codebase health report.
 ```
 
@@ -835,8 +858,7 @@ prompt: |
 2. **Parallelize independent tasks** - Multiple subagent calls in one message run concurrently
 3. **Use `sequential_when_repeated: true`** - For tasks that shouldn't run in parallel (e.g., database migrations)
 4. **Scope extensions appropriately** - Give subagents only the tools they need
-5. **Use background delegation for independent work** - Pass `async: true` to `delegate`, then collect results with `load(source: "<task_id>")`
-6. **Handle failures gracefully** - Design workflows to continue even if one subagent fails
+5. **Handle failures gracefully** - Design workflows to continue even if one subagent fails
 
 ### Technical Details
 

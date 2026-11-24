@@ -1,8 +1,14 @@
+export type RecentModel = {
+  provider: string;
+  model: string;
+};
+
 export interface ExternalBackendConfig {
   enabled: boolean;
   url: string;
   secret: string;
   certFingerprint?: string;
+  workingDir?: string;
 }
 
 export interface KeyboardShortcuts {
@@ -25,8 +31,10 @@ export type DefaultKeyboardShortcuts = {
 
 // prettier-ignore
 export type LanguageSetting =
-  | 'system' | 'en' | 'es' | 'fr' | 'de' | 'it' | 'pt' | 'id' | 'ms' | 'vi'
+  | 'system' | 'en' | 'es' | 'fr' | 'de' | 'it' | 'pt' | 'nl' | 'id' | 'ms' | 'vi'
   | 'hi' | 'ja' | 'ko' | 'ru' | 'tr' | 'zh-CN' | 'zh-TW';
+
+export type ShowThinking = 'always' | 'collapsed' | 'never';
 
 export interface Settings {
   // Desktop app settings
@@ -42,12 +50,14 @@ export interface Settings {
   keyboardShortcuts: KeyboardShortcuts;
 
   // UI preferences (migrated from localStorage)
-  theme: 'dark' | 'light';
+  theme: 'dark' | 'light' | 'aura';
   useSystemTheme: boolean;
   language: LanguageSetting;
   responseStyle: string;
   showPricing: boolean;
   seenAnnouncementIds: string[];
+  recentModels: RecentModel[];
+  showThinking: ShowThinking;
 }
 
 export type SettingKey = keyof Settings;
@@ -88,6 +98,8 @@ export const defaultSettings: Settings = {
   responseStyle: 'concise',
   showPricing: true,
   seenAnnouncementIds: [],
+  recentModels: [],
+  showThinking: 'collapsed',
 };
 
 export function getKeyboardShortcuts(settings: Settings): KeyboardShortcuts {

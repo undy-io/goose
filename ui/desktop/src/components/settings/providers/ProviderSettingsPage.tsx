@@ -1,9 +1,12 @@
 import { useEffect, useState, useCallback, useRef, useMemo } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate } from 'react-router';
 import { ScrollArea } from '../../ui/scroll-area';
 import BackButton from '../../ui/BackButton';
 import ProviderGrid from './ProviderGrid';
-import { acpListProviderDetails } from '../../../acp/providers';
+import {
+  acpListSettingsProviderDetails,
+  acpListSetupProviderDetails,
+} from '../../../acp/providers';
 import type { ProviderDetails } from '../../../types/providers';
 import { createNavigationHandler } from '../../../utils/navigationUtils';
 import { defineMessages, useIntl } from '../../../i18n';
@@ -31,14 +34,9 @@ const i18n = defineMessages({
 interface ProviderSettingsProps {
   onClose: () => void;
   isOnboarding: boolean;
-  onProviderLaunched?: (model?: string) => void;
 }
 
-export default function ProviderSettings({
-  onClose,
-  isOnboarding,
-  onProviderLaunched,
-}: ProviderSettingsProps) {
+export default function ProviderSettings({ onClose, isOnboarding }: ProviderSettingsProps) {
   const intl = useIntl();
   const navigate = useNavigate();
   const [loading, setLoading] = useState(true);
@@ -51,7 +49,9 @@ export default function ProviderSettings({
   const loadProviders = useCallback(async () => {
     setLoading(true);
     try {
-      const result = await acpListProviderDetails();
+      const result = await (isOnboarding
+        ? acpListSetupProviderDetails()
+        : acpListSettingsProviderDetails());
       if (result) {
         setProviders(result);
         initialLoadDone.current = true;
@@ -61,7 +61,7 @@ export default function ProviderSettings({
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [isOnboarding]);
 
   // Load providers only once when component mounts
   useEffect(() => {
@@ -72,10 +72,12 @@ export default function ProviderSettings({
   // This function will be passed to ProviderGrid for manual refreshes after config changes
   const refreshProviders = useCallback(async () => {
     if (initialLoadDone.current) {
-      const result = await acpListProviderDetails();
+      const result = await (isOnboarding
+        ? acpListSetupProviderDetails()
+        : acpListSettingsProviderDetails());
       if (result) setProviders(result);
     }
-  }, []);
+  }, [isOnboarding]);
 
   return (
     <div className="h-screen w-full flex flex-col bg-background-primary text-text-primary">
@@ -111,7 +113,6 @@ export default function ProviderSettings({
                   isOnboarding={isOnboarding}
                   refreshProviders={refreshProviders}
                   setView={setView}
-                  onModelSelected={onProviderLaunched}
                 />
               )}
             </div>

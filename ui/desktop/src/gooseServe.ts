@@ -33,6 +33,7 @@ export interface StartGooseServeOptions extends FindGooseBinaryOptions {
   serverSecret: string;
   tls?: boolean;
   env?: Record<string, string | undefined>;
+  loginShellPath?: string | null;
   logger?: Logger;
   diagnosticsDir?: string;
   readinessFetch?: ReadinessFetch;
@@ -288,7 +289,8 @@ const withStartupDiagnosticsPath = (
 const buildGooseServeEnv = (
   serverSecret: string,
   binaryPath: string,
-  additionalEnv: Record<string, string | undefined>
+  additionalEnv: Record<string, string | undefined>,
+  loginShellPath?: string | null
 ): Record<string, string | undefined> => {
   const homeDir = process.env.HOME || os.homedir();
   const pathKey = process.platform === 'win32' ? 'Path' : 'PATH';
@@ -297,7 +299,11 @@ const buildGooseServeEnv = (
   const env: Record<string, string | undefined> = {
     ...process.env,
     HOME: homeDir,
-    [pathKey]: `${path.dirname(binaryPath)}${path.delimiter}${currentPath}`,
+    // The bundled goose and node/npx/uvx launchers are only a fallback; whatever
+    // the user has installed wins.
+    [pathKey]: [loginShellPath, currentPath, path.dirname(binaryPath)]
+      .filter(Boolean)
+      .join(path.delimiter),
   };
 
   if (process.platform === 'win32') {
@@ -322,6 +328,7 @@ export const startGooseServe = async ({
   serverSecret,
   tls = false,
   env: additionalEnv = {},
+  loginShellPath,
   isPackaged,
   resourcesPath,
   logger = defaultLogger,
@@ -344,7 +351,7 @@ export const startGooseServe = async ({
   } catch (error) {
     const message = errorMessage(error);
     startupTrace?.record('binary_resolve_error', { message });
-    throw new Error(withStartupDiagnosticsPath(message, startupDiagnosticsPath));
+    throw new Error(withStartupDiagnosticsPath(message, startupDiagnosticsPath), { cause: error });
   }
 
   const port = await findAvailablePort();
@@ -360,6 +367,7 @@ export const startGooseServe = async ({
     ...(tls ? ['--tls'] : []),
     '--platform',
     'desktop',
+    '--enable-scheduler',
     '--host',
     '127.0.0.1',
     '--port',
@@ -384,7 +392,7 @@ export const startGooseServe = async ({
   }
 
   const spawnOptions = {
-    env: buildGooseServeEnv(secretKey, goosePath, additionalEnv),
+    env: buildGooseServeEnv(secretKey, goosePath, additionalEnv, loginShellPath),
     cwd: workingDir,
     windowsHide: true,
     shell: false as const,

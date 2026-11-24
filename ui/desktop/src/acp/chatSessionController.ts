@@ -1,18 +1,27 @@
 import { v7 as uuidv7 } from 'uuid';
-import type { GooseExtension } from '@aaif/goose-sdk';
+import type { GooseExtension } from '@aaif/goose-acp-client';
 import { AppEvents } from '../constants/events';
 import { ChatState } from '../types/chatState';
 import type { Session } from '../types/session';
-import { errorMessage } from '../utils/conversionUtils';
 import { showExtensionLoadResults } from '../utils/extensionErrorUtils';
-import { createUserMessage, getPendingToolConfirmationIds, type Message } from '../types/message';
+import {
+  createUserMessage,
+  getPendingToolConfirmationIds,
+  type ImageData,
+  type Message,
+} from '../types/message';
 import {
   acpChatSessionActions,
   acpChatSessionStore,
   type AcpChatSessionSnapshot,
 } from './chatSessionStore';
 import { cancelAcpElicitationRequestsForSession } from './elicitationRequests';
-import { parseAcpCreditsExhaustedError, type AcpCreditsExhaustedError } from './errors';
+import {
+  formatAcpError,
+  isAcpTurnError,
+  parseAcpCreditsExhaustedError,
+  type AcpCreditsExhaustedError,
+} from './errors';
 import { cancelAcpPermissionRequestsForSession } from './permissionRequests';
 import { acpCancelPrompt, acpPromptSession } from './prompt';
 import {
@@ -33,14 +42,16 @@ export interface AcpSnapshotOptions {
   getCurrentSnapshot(): AcpChatSessionSnapshot | undefined;
 }
 
+export type PromptOutcome = { status: 'completed' } | { status: 'failed'; message?: string };
+
 export interface AcpSubmitMessageOptions extends AcpSnapshotOptions {
-  onFinish(error?: string): void | Promise<void>;
+  onFinish(outcome: PromptOutcome): void | Promise<void>;
 }
 
 export interface AcpChatSessionController {
   createSession(
     cwd: string,
-    gooseExtensions: GooseExtension[],
+    gooseExtensions: GooseExtension[] | undefined,
     recipe?: AcpRecipeOptions
   ): Promise<Session>;
   loadSession(sessionId: string, options?: AcpLoadSessionOptions): Promise<void>;
@@ -55,7 +66,8 @@ export interface AcpChatSessionController {
     sessionId: string,
     messageId: string,
     newContent: string,
-    editType: 'fork' | 'edit' | undefined,
+    editType: 'fork' | 'edit',
+    retainedImages: ImageData[],
     options: AcpSubmitMessageOptions
   ): Promise<void>;
 }
@@ -87,7 +99,8 @@ function assertNoPendingPromptCancellation(sessionId: string): void {
 async function forkSessionWithEditedMessage(
   sessionId: string,
   message: Message,
-  editedMessage: string
+  editedMessage: string,
+  editedImages: ImageData[]
 ): Promise<void> {
   const targetSessionId = await acpForkSession(sessionId, message.created);
 
@@ -96,6 +109,7 @@ async function forkSessionWithEditedMessage(
       newSessionId: targetSessionId,
       shouldStartAgent: true,
       editedMessage,
+      editedImages,
     },
   });
   window.dispatchEvent(event);
@@ -103,7 +117,7 @@ async function forkSessionWithEditedMessage(
 
 async function createSession(
   cwd: string,
-  gooseExtensions: GooseExtension[],
+  gooseExtensions: GooseExtension[] | undefined,
   recipe?: AcpRecipeOptions
 ): Promise<Session> {
   const { sessionId, sessionInfo, meta } = await acpNewSession(cwd, gooseExtensions, recipe);
@@ -120,7 +134,7 @@ async function createSession(
 
 async function loadSession(sessionId: string, options: AcpLoadSessionOptions = {}): Promise<void> {
   const cached = acpChatSessionStore.getSnapshot(sessionId);
-  if (cached?.session) {
+  if (cached?.session && !cached.sessionLoadError) {
     window.dispatchEvent(
       new CustomEvent(AppEvents.SESSION_EXTENSIONS_LOADED, { detail: { sessionId } })
     );
@@ -154,7 +168,7 @@ async function loadSessionFromServer(
     options.onSessionLoaded?.();
   } catch (error) {
     console.error('Failed to load ACP session:', error);
-    acpChatSessionActions.failSessionLoad(sessionId, errorMessage(error));
+    acpChatSessionActions.failSessionLoad(sessionId, formatAcpError(error));
   }
 }
 
@@ -179,7 +193,7 @@ async function submitMessage(
       return;
     }
     if (acpChatSessionActions.finishPromptAttemptIfCurrent(sessionId, promptAttemptId)) {
-      void options.onFinish();
+      void options.onFinish({ status: 'completed' });
     }
   } catch (error) {
     if (acpChatSessionActions.clearPromptCancellation(sessionId, promptAttemptId)) {
@@ -198,22 +212,21 @@ async function submitMessage(
       ];
       acpChatSessionActions.setMessages(sessionId, messages);
       if (acpChatSessionActions.finishPromptAttemptIfCurrent(sessionId, promptAttemptId)) {
-        void options.onFinish();
+        void options.onFinish({ status: 'failed' });
       }
       return;
     }
 
-    const submitError = 'Submit error: ' + errorMessage(error);
-    if (
-      acpChatSessionActions.finishPromptAttemptIfCurrent(sessionId, promptAttemptId, submitError)
-    ) {
-      void options.onFinish(submitError);
+    const message = isAcpTurnError(error) ? undefined : formatAcpError(error);
+    if (acpChatSessionActions.finishPromptAttemptIfCurrent(sessionId, promptAttemptId)) {
+      void options.onFinish({ status: 'failed', message });
     }
   }
 }
 
 function stop(sessionId: string): void {
-  const storedPromptAttemptId = acpChatSessionStore.getSnapshot(sessionId)?.activePromptAttemptId;
+  const snapshot = acpChatSessionStore.getSnapshot(sessionId);
+  const storedPromptAttemptId = snapshot?.activePromptAttemptId;
   const hasStoredAcpPrompt = storedPromptAttemptId !== null && storedPromptAttemptId !== undefined;
 
   if (hasStoredAcpPrompt) {
@@ -226,6 +239,11 @@ function stop(sessionId: string): void {
     return;
   }
 
+  // A session load has nothing to cancel; ending it here would leave the replay fast path.
+  if (snapshot?.chatState === ChatState.LoadingConversation) {
+    return;
+  }
+
   acpChatSessionActions.setChatState(sessionId, ChatState.Idle);
 }
 
@@ -233,12 +251,12 @@ async function updateMessage(
   sessionId: string,
   messageId: string,
   newContent: string,
-  editType: 'fork' | 'edit' | undefined,
+  editType: 'fork' | 'edit',
+  retainedImages: ImageData[],
   options: AcpSubmitMessageOptions
 ): Promise<void> {
   assertNoPendingPromptCancellation(sessionId);
 
-  const resolvedEditType = editType ?? 'fork';
   const currentSnapshot = options.getCurrentSnapshot();
   const storedSnapshot = acpChatSessionStore.getSnapshot(sessionId);
   const activePromptAttemptId = storedSnapshot?.activePromptAttemptId;
@@ -249,8 +267,8 @@ async function updateMessage(
     throw new Error(`Message with id ${messageId} not found in current messages`);
   }
 
-  if (resolvedEditType === 'fork') {
-    await forkSessionWithEditedMessage(sessionId, message, newContent);
+  if (editType === 'fork') {
+    await forkSessionWithEditedMessage(sessionId, message, newContent, retainedImages);
     return;
   }
 
@@ -303,13 +321,7 @@ async function updateMessage(
     await acpTruncateSessionConversation(sessionId, message.created);
 
     const truncatedMessages = currentMessages.filter((m) => m.created < message.created);
-    const updatedUserMessage = createUserMessage(newContent);
-
-    for (const content of message.content) {
-      if (content.type === 'image') {
-        updatedUserMessage.content.push(content);
-      }
-    }
+    const updatedUserMessage = createUserMessage(newContent, retainedImages);
 
     const messagesForUI = [...truncatedMessages, updatedUserMessage];
     acpChatSessionActions.setMessages(sessionId, messagesForUI);

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef } from 'react';
 import { defineMessages, useIntl } from '../i18n';
 import { AppEvents } from '../constants/events';
+import { toastError } from '../toasts';
 import { ChatState } from '../types/chatState';
 
 import type { TokenState } from '../types/chat';
@@ -8,6 +9,7 @@ import type { Session } from '../types/session';
 
 import {
   createUserMessage,
+  type ImageData,
   type Message,
   type NotificationEvent,
   type UserInput,
@@ -15,7 +17,7 @@ import {
 import { errorMessage } from '../utils/conversionUtils';
 import type { UseChatSessionParams, UseChatSessionResult } from './useChatSessionTypes';
 import { resolveAcpElicitationRequest } from '../acp/elicitationRequests';
-import { acpChatSessionController } from '../acp/chatSessionController';
+import { acpChatSessionController, type PromptOutcome } from '../acp/chatSessionController';
 import {
   acpChatSessionActions,
   acpChatSessionStore,
@@ -66,6 +68,7 @@ export function useChatSession({
   const sessionLoadError = acpSnapshot?.sessionLoadError;
   const tokenState = acpSnapshot?.tokenState ?? initialTokenState;
   const queueProcessingBlocked = acpSnapshot?.pendingCancelPromptAttemptId != null;
+  const hasActiveRun = acpSnapshot?.activeRunId != null;
 
   const snapshotRef = useRef(acpSnapshot);
   snapshotRef.current = acpSnapshot;
@@ -106,8 +109,12 @@ export function useChatSession({
   }, [getCurrentSnapshot, sessionId]);
 
   const onFinish = useCallback(
-    async (error?: string): Promise<void> => {
-      if (!error) {
+    async (outcome: PromptOutcome): Promise<void> => {
+      if (outcome.status === 'failed') {
+        if (outcome.message) {
+          toastError({ title: "Couldn't send message", msg: outcome.message });
+        }
+      } else {
         try {
           const [notificationsEnabled, anyWindowFocused] = await Promise.all([
             window.electron.getSetting('enableNotifications'),
@@ -142,12 +149,20 @@ export function useChatSession({
     [getCurrentSnapshot, onFinish, sessionId]
   );
 
+  const retrySessionLoad = useCallback(
+    () => acpChatSessionController.loadSession(sessionId, { onSessionLoaded }),
+    [sessionId, onSessionLoaded]
+  );
+
+  const refreshSession = useCallback(
+    () => acpChatSessionController.restoreSession(sessionId),
+    [sessionId]
+  );
+
   // Load session on mount or sessionId change
   useEffect(() => {
-    if (!sessionId) return;
-
-    void acpChatSessionController.loadSession(sessionId, { onSessionLoaded });
-  }, [sessionId, onSessionLoaded]);
+    void retrySessionLoad();
+  }, [retrySessionLoad]);
 
   const handleSubmit = useCallback(
     async (input: UserInput) => {
@@ -183,9 +198,14 @@ export function useChatSession({
         window.dispatchEvent(new CustomEvent(AppEvents.SESSION_CREATED));
       }
 
-      const newMessage = hasNewMessage
-        ? createUserMessage(userMessage, images)
-        : currentMessages[currentMessages.length - 1];
+      const lastMessage = currentMessages[currentMessages.length - 1];
+      // An empty submit sends the last message again as the prompt; an assistant
+      // reply sent that way reaches the model as if the user had pasted it.
+      if (!hasNewMessage && lastMessage.role !== 'user') {
+        return;
+      }
+
+      const newMessage = hasNewMessage ? createUserMessage(userMessage, images) : lastMessage;
       const messagesForStore = clearsConversation
         ? []
         : hasNewMessage
@@ -280,16 +300,27 @@ export function useChatSession({
   }, [sessionId]);
 
   const onMessageUpdate = useCallback(
-    async (messageId: string, newContent: string, editType: 'fork' | 'edit' = 'fork') => {
+    async (
+      messageId: string,
+      newContent: string,
+      editType: 'fork' | 'edit',
+      retainedImages: ImageData[]
+    ) => {
       try {
-        await acpChatSessionController.updateMessage(sessionId, messageId, newContent, editType, {
-          getCurrentSnapshot,
-          onFinish,
-        });
+        await acpChatSessionController.updateMessage(
+          sessionId,
+          messageId,
+          newContent,
+          editType,
+          retainedImages,
+          {
+            getCurrentSnapshot,
+            onFinish,
+          }
+        );
       } catch (error) {
         const errorMsg = errorMessage(error);
         console.error('Failed to edit message:', error);
-        const { toastError } = await import('../toasts');
         toastError({
           title: 'Failed to edit message',
           msg: errorMsg,
@@ -331,10 +362,13 @@ export function useChatSession({
     onSteerQueuedMessage,
     submitElicitationResponse,
     stopStreaming,
+    retrySessionLoad,
+    refreshSession,
     tokenState,
     notifications: notificationsMap,
     pauseQueueOnStop: false,
     queueProcessingBlocked,
+    hasActiveRun,
     onMessageUpdate,
   };
 }

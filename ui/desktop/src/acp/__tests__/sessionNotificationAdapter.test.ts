@@ -1,4 +1,4 @@
-import type { GooseSessionNotification_unstable } from '@aaif/goose-sdk';
+import type { GooseSessionNotification_unstable } from '@aaif/goose-acp-client';
 import type { RequestPermissionRequest, SessionNotification } from '@agentclientprotocol/sdk';
 import { describe, expect, it } from 'vitest';
 import { getToolResponses, type Message, type NotificationEvent } from '../../types/message';
@@ -18,6 +18,8 @@ const DEFAULT_TOOL_CALL_UPDATE = {
   sessionUpdate: 'tool_call_update',
   toolCallId: 'tool-1',
 } as const;
+const OUTPUT_TOKEN_LIMIT_FALLBACK_TEXT =
+  'Response stopped because the model reached its output-token limit.';
 
 function acpUpdate(update: SessionNotification['update']): SessionNotification {
   return {
@@ -112,13 +114,37 @@ function firstContent(message: Message): Message['content'][number] {
   return content;
 }
 
+function permissionRequest(
+  sessionId: string,
+  toolCallId: string,
+  title: string,
+  path: string
+): RequestPermissionRequest {
+  return {
+    sessionId,
+    options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+    toolCall: {
+      toolCallId,
+      title,
+      rawInput: { path },
+      content: [{ type: 'content', content: { type: 'text', text: `Allow ${title}?` } }],
+    },
+  };
+}
+
 describe('createAcpSessionNotificationAdapter', () => {
   describe('apply', () => {
     describe('message chunks', () => {
       it('maps and merges text chunks by role', () => {
         const adapter = createAcpSessionNotificationAdapter();
 
-        adapter.apply(agentText('Hello '));
+        adapter.apply(
+          acpUpdate({
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'Hello ' },
+            _meta: { goose: { operationLogs: ['ops_auto_effort: thinking high'] } },
+          } as SessionNotification['update'])
+        );
 
         const secondChunkStateChanges = adapter.apply(agentText('world'));
         let messages = expectOnlyMessagesChange(secondChunkStateChanges);
@@ -126,6 +152,7 @@ describe('createAcpSessionNotificationAdapter', () => {
         expect(messages).toHaveLength(1);
         expect(messages[0].role).toBe('assistant');
         expect(firstContent(messages[0])).toMatchObject({ type: 'text', text: 'Hello world' });
+        expect(messages[0].metadata.operationLogs).toEqual(['ops_auto_effort: thinking high']);
 
         const userTextStateChanges = adapter.apply(userText('Question'));
         messages = expectOnlyMessagesChange(userTextStateChanges);
@@ -143,6 +170,42 @@ describe('createAcpSessionNotificationAdapter', () => {
 
         expect(messages).toHaveLength(1);
         expect(firstContent(messages[0])).toMatchObject({ type: 'text', text: 'Hell' });
+      });
+
+      it('keeps streamed content visible when an output-limit fallback chunk arrives later', () => {
+        const adapter = createAcpSessionNotificationAdapter();
+
+        adapter.apply(
+          acpUpdate({
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'Partial response' },
+            _meta: { goose: { messageId: 'msg-1' } },
+          } as SessionNotification['update'])
+        );
+
+        const messages = expectOnlyMessagesChange(
+          adapter.apply(
+            acpUpdate({
+              sessionUpdate: 'agent_message_chunk',
+              content: { type: 'text', text: OUTPUT_TOKEN_LIMIT_FALLBACK_TEXT },
+              _meta: {
+                goose: {
+                  messageId: 'msg-1',
+                  outputTokenLimitReached: true,
+                  fallbackContent: true,
+                },
+              },
+            } as SessionNotification['update'])
+          )
+        );
+
+        expect(messages).toHaveLength(1);
+        expect(firstContent(messages[0])).toMatchObject({
+          type: 'text',
+          text: 'Partial response',
+        });
+        expect(messages[0].metadata.outputTokenLimitReached).toBe(true);
+        expect(messages[0].metadata.fallbackContent).toBeUndefined();
       });
 
       it('reconciles locally rendered steer text with server chunks', () => {
@@ -284,7 +347,13 @@ describe('createAcpSessionNotificationAdapter', () => {
         });
 
         const thoughtAdapter = createAcpSessionNotificationAdapter();
-        thoughtAdapter.apply(agentThought('Thinking '));
+        thoughtAdapter.apply(
+          acpUpdate({
+            sessionUpdate: 'agent_thought_chunk',
+            content: { type: 'text', text: 'Thinking ' },
+            _meta: { goose: { operationLogs: ['ops_auto_effort: thinking high'] } },
+          } as SessionNotification['update'])
+        );
 
         const thoughtStateChanges = thoughtAdapter.apply(agentThought('more'));
         const thoughtMessages = expectOnlyMessagesChange(thoughtStateChanges);
@@ -295,11 +364,166 @@ describe('createAcpSessionNotificationAdapter', () => {
           thinking: 'Thinking more',
           signature: '',
         });
+        expect(thoughtMessages[0].metadata.operationLogs).toEqual([
+          'ops_auto_effort: thinking high',
+        ]);
+      });
+
+      it('preserves output-limit metadata when creating a thought message', () => {
+        const adapter = createAcpSessionNotificationAdapter();
+
+        const messages = expectOnlyMessagesChange(
+          adapter.apply(
+            acpUpdate({
+              sessionUpdate: 'agent_thought_chunk',
+              content: { type: 'text', text: 'Truncated thinking' },
+              _meta: {
+                goose: {
+                  messageId: 'thought-1',
+                  outputTokenLimitReached: true,
+                },
+              },
+            } as SessionNotification['update'])
+          )
+        );
+
+        expect(messages).toHaveLength(1);
+        expect(messages[0].metadata.outputTokenLimitReached).toBe(true);
+      });
+
+      it('preserves output-limit metadata when updating a thought message', () => {
+        const adapter = createAcpSessionNotificationAdapter();
+
+        adapter.apply(
+          acpUpdate({
+            sessionUpdate: 'agent_thought_chunk',
+            content: { type: 'text', text: 'Truncated ' },
+            _meta: { goose: { messageId: 'thought-1' } },
+          } as SessionNotification['update'])
+        );
+
+        const messages = expectOnlyMessagesChange(
+          adapter.apply(
+            acpUpdate({
+              sessionUpdate: 'agent_thought_chunk',
+              content: { type: 'text', text: 'thinking' },
+              _meta: {
+                goose: {
+                  messageId: 'thought-1',
+                  outputTokenLimitReached: true,
+                },
+              },
+            } as SessionNotification['update'])
+          )
+        );
+
+        expect(messages).toHaveLength(1);
+        expect(firstContent(messages[0])).toMatchObject({
+          type: 'thinking',
+          thinking: 'Truncated thinking',
+        });
+        expect(messages[0].metadata.outputTokenLimitReached).toBe(true);
+      });
+
+      it('stores the model that produced each assistant message', () => {
+        const adapter = createAcpSessionNotificationAdapter();
+        const inference = { provider: 'openai', requestedModel: 'gpt-4o' };
+
+        adapter.apply(
+          acpUpdate({
+            sessionUpdate: 'agent_thought_chunk',
+            content: { type: 'text', text: 'Thinking' },
+            _meta: { goose: { messageId: 'msg-1', inference } },
+          } as SessionNotification['update'])
+        );
+        adapter.apply(
+          acpUpdate({
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'Answer' },
+            _meta: { goose: { messageId: 'msg-1', inference } },
+          } as SessionNotification['update'])
+        );
+        const messages = expectOnlyMessagesChange(
+          adapter.apply(
+            acpUpdate({
+              ...DEFAULT_TOOL_CALL,
+              _meta: {
+                goose: {
+                  messageId: 'msg-2',
+                  inference: {
+                    provider: 'openai',
+                    requestedModel: 'gpt-4o-mini',
+                    resolvedModel: 'gpt-4o-mini-2024-07-18',
+                    providerSessionId: 'not-for-clients',
+                  },
+                },
+              },
+            })
+          )
+        );
+
+        expect(messages.map((message) => message.metadata.inference)).toEqual([
+          { provider: 'openai', requestedModel: 'gpt-4o' },
+          {
+            provider: 'openai',
+            requestedModel: 'gpt-4o-mini',
+            resolvedModel: 'gpt-4o-mini-2024-07-18',
+          },
+        ]);
+      });
+
+      it('ignores malformed inference metadata and inference on user messages', () => {
+        const adapter = createAcpSessionNotificationAdapter();
+
+        adapter.apply(
+          acpUpdate({
+            sessionUpdate: 'user_message_chunk',
+            content: { type: 'text', text: 'Hi' },
+            _meta: {
+              goose: {
+                messageId: 'user-1',
+                inference: { provider: 'openai', requestedModel: 'gpt-4o' },
+              },
+            },
+          } as SessionNotification['update'])
+        );
+        const messages = expectOnlyMessagesChange(
+          adapter.apply(
+            acpUpdate({
+              sessionUpdate: 'agent_message_chunk',
+              content: { type: 'text', text: 'Hello' },
+              _meta: { goose: { messageId: 'msg-1', inference: { provider: 'openai' } } },
+            } as SessionNotification['update'])
+          )
+        );
+
+        expect(messages.map((message) => message.metadata.inference)).toEqual([
+          undefined,
+          undefined,
+        ]);
       });
     });
 
     describe('tools', () => {
-      it('maps tool calls and successful responses, including MCP app metadata', () => {
+      it('preserves the subagent session ID without MCP app metadata', () => {
+        const adapter = createAcpSessionNotificationAdapter();
+        const messages = expectOnlyMessagesChange(
+          adapter.apply(
+            acpUpdate({
+              ...DEFAULT_TOOL_CALL_UPDATE,
+              status: 'completed',
+              _meta: { goose: { subagentSessionId: 'child-session' } },
+            })
+          )
+        );
+
+        expect(getToolResponses(messages[0])[0].toolResult).toMatchObject({
+          status: 'success',
+          value: { _meta: { subagent_session_id: 'child-session' } },
+        });
+      });
+
+      it('maps tool calls and successful responses, preserving app and subagent metadata', () => {
         const adapter = createAcpSessionNotificationAdapter();
 
         const toolCallStateChanges = adapter.apply(
@@ -313,6 +537,7 @@ describe('createAcpSessionNotificationAdapter', () => {
             locations: [{ path: 'README.md', line: 1 }],
             _meta: {
               goose: {
+                operationLogs: ['ops_auto_effort: thinking high'],
                 toolCall: {
                   extensionName: 'developer',
                   toolName: 'read_file',
@@ -325,6 +550,7 @@ describe('createAcpSessionNotificationAdapter', () => {
 
         expect(messages).toHaveLength(1);
         expect(messages[0].role).toBe('assistant');
+        expect(messages[0].metadata.operationLogs).toEqual(['ops_auto_effort: thinking high']);
         expect(firstContent(messages[0])).toMatchObject({
           type: 'toolRequest',
           id: 'tool-1',
@@ -358,10 +584,12 @@ describe('createAcpSessionNotificationAdapter', () => {
             ],
             _meta: {
               goose: {
+                subagentSessionId: 'child-session',
                 mcpApp: {
                   resourceUri: 'ui://app/resource',
                   extensionName: 'developer',
                   toolName: 'read_file',
+                  toolNameIsActual: true,
                 },
               },
             },
@@ -380,9 +608,11 @@ describe('createAcpSessionNotificationAdapter', () => {
               content: [{ type: 'text', text: 'rendered result' }],
               isError: false,
               _meta: {
+                subagent_session_id: 'child-session',
                 ui: { resourceUri: 'ui://app/resource' },
                 extensionName: 'developer',
                 toolName: 'read_file',
+                toolNameIsActual: true,
               },
             },
           },
@@ -393,7 +623,7 @@ describe('createAcpSessionNotificationAdapter', () => {
         });
       });
 
-      it('maps failed tool responses to error results', () => {
+      it('preserves failed tool responses as results with error status', () => {
         const adapter = createAcpSessionNotificationAdapter();
 
         const failedToolStateChanges = adapter.apply(
@@ -413,8 +643,12 @@ describe('createAcpSessionNotificationAdapter', () => {
           type: 'toolResponse',
           id: 'tool-1',
           toolResult: {
-            status: 'error',
-            error: 'permission denied',
+            status: 'success',
+            value: {
+              content: [{ type: 'text', text: 'permission denied' }],
+              structuredContent: 'permission denied',
+              isError: true,
+            },
           },
           metadata: {
             title: 'Read file',
@@ -573,8 +807,11 @@ describe('createAcpSessionNotificationAdapter', () => {
             content,
           },
           toolResult: {
-            status: 'error',
-            error: 'file not found',
+            status: 'success',
+            value: {
+              content: [{ type: 'text', text: 'file not found' }],
+              isError: true,
+            },
           },
         });
       });
@@ -758,6 +995,7 @@ describe('createAcpSessionNotificationAdapter', () => {
           type: 'tokenState',
           tokenState: {
             totalTokens: 42,
+            contextLimit: 200,
             accumulatedInputTokens: 10,
             accumulatedOutputTokens: 15,
             accumulatedTotalTokens: 25,
@@ -829,7 +1067,10 @@ describe('createAcpSessionNotificationAdapter', () => {
         },
       };
 
-      const permissionStateChanges = adapter.applyPermissionRequest(request);
+      const permissionStateChanges = adapter.applyPermissionRequest({
+        generation: 'permission-generation-1',
+        request,
+      });
       const messages = expectOnlyMessagesChange(permissionStateChanges);
 
       expect(messages).toHaveLength(1);
@@ -838,12 +1079,50 @@ describe('createAcpSessionNotificationAdapter', () => {
         type: 'actionRequired',
         data: {
           actionType: 'toolConfirmation',
+          generation: 'permission-generation-1',
           id: 'tool-1',
           toolName: 'edit_file',
           arguments: { path: 'README.md' },
           prompt: 'Allow editing README.md?',
         },
       });
+    });
+
+    it('replaces reused tool call IDs with the current permission details', () => {
+      const adapter = createAcpSessionNotificationAdapter();
+      const first = permissionRequest(SESSION_ID, 'tool-1', 'Read file', 'README.md');
+      const second = permissionRequest(SESSION_ID, 'tool-1', 'Run command', 'secrets.txt');
+
+      adapter.applyPermissionRequest({ generation: 'generation-a', request: first });
+      const messages = expectOnlyMessagesChange(
+        adapter.applyPermissionRequest({ generation: 'generation-b', request: second })
+      );
+
+      expect(messages).toHaveLength(1);
+      expect(firstContent(messages[0])).toMatchObject({
+        type: 'actionRequired',
+        data: {
+          actionType: 'toolConfirmation',
+          generation: 'generation-b',
+          id: 'tool-1',
+          toolName: 'Run command',
+          arguments: { path: 'secrets.txt' },
+          prompt: 'Allow Run command?',
+        },
+      });
+    });
+
+    it('removes only the matching permission generation when cancelled', () => {
+      const adapter = createAcpSessionNotificationAdapter();
+      const request = permissionRequest(SESSION_ID, 'tool-1', 'Read file', 'README.md');
+      adapter.applyPermissionRequest({ generation: 'generation-a', request });
+
+      expect(adapter.cancelPermissionRequest('tool-1', 'generation-stale')).toEqual([]);
+      const messages = expectOnlyMessagesChange(
+        adapter.cancelPermissionRequest('tool-1', 'generation-a')
+      );
+
+      expect(messages).toEqual([]);
     });
   });
 

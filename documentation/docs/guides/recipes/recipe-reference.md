@@ -173,8 +173,6 @@ The `extensions` field allows you to specify which Model Context Protocol (MCP) 
 - **`builtin`**: Built-in extension that is part of the bundled goose MCP server
 - **`platform`**: Platform extensions that run in the agent process
 - **`streamable_http`**: Streamable HTTP client with URI endpoint
-- **`frontend`**: Frontend-provided tools called through the frontend
-- **`inline_python`**: Inline Python code executed using uvx. Requires `code` field; optional `dependencies` for packages.
 
 :::note Summon Extension and Subagents
 The `delegate` and `load` tools are provided by the `summon` platform extension. When a recipe specifies an explicit `extensions` block, only the listed extensions are available — default platform extensions like `summon` are not automatically included. If your recipe needs subagent delegation, add `summon` to your extensions list:
@@ -222,16 +220,6 @@ extensions:
     timeout: 60
     description: "GitHub MCP extension for repository operations"
     
-  - type: inline_python
-    name: data_processor
-    code: |
-      import pandas as pd
-      print("Processing data...")
-    dependencies:
-      - pandas
-      - numpy
-    timeout: 120
-    description: "Process data using pandas"
 ```
 
   </TabItem>
@@ -265,14 +253,6 @@ extensions:
       "env_keys": ["GITHUB_PERSONAL_ACCESS_TOKEN"],
       "timeout": 60,
       "description": "GitHub MCP extension for repository operations"
-    },
-    {
-      "type": "inline_python",
-      "name": "data_processor",
-      "code": "import pandas as pd\nprint(\"Processing data...\")",
-      "dependencies": ["pandas", "numpy"],
-      "timeout": 120,
-      "description": "Process data using pandas"
     }
   ]
 }
@@ -281,22 +261,14 @@ extensions:
   </TabItem>
 </Tabs>
 
-#### Extension Secrets
+#### Extension environment variables
 
-This feature is only available through the CLI.
+Extensions can declare the names of required environment variables in `env_keys`. goose resolves these values when the extension starts, using an environment variable first and then goose secret storage (the system keyring, or `secrets.yaml` when the keyring is disabled).
 
-If a recipe uses an extension that requires a secret, goose can prompt users to provide the secret when running the recipe:
-
-1. When a recipe is loaded, goose scans all extensions (including those in subrecipes) for `env_keys` fields
-2. If any required environment variables are missing from the secure keyring, goose prompts the user to enter them
-3. Values are stored securely in the system keyring and reused for subsequent runs
-
-To update a stored secret, remove it from the system keyring and run the recipe again to be re-prompted.
+Recipe loading does not prompt for missing values. Configure them before starting the recipe; if a required value is unavailable, the extension reports an initialization error.
 
 :::info
-This feature is designed to prompt for and securely store secrets (such as API keys), but `env_keys` can include any environment variable needed by the extension (such as API endpoints, configuration values, etc.).
-
-Users can press `ESC` to skip entering a variable if it's optional for the extension. 
+`env_keys` can include secrets such as API keys as well as non-secret configuration such as API endpoints.
 :::
 
 ### Parameters
@@ -532,15 +504,19 @@ The `settings` field allows you to configure the AI model and provider settings 
 
 #### Understanding max_turns
 
-The `max_turns` setting controls how many iterations an agent can perform before stopping. When set in a recipe's settings, it applies to that recipe's execution and any subagents or subrecipes it creates (unless they specify their own value).
+The `max_turns` setting controls how many iterations an agent can perform before stopping. When set in a recipe's settings, it applies to that recipe's execution.
 
-**Configuration precedence (highest to lowest):**
-1. Subagent tool call override
-2. Recipe `settings.max_turns`
-3. `GOOSE_SUBAGENT_MAX_TURNS` environment variable
-4. Default value (1000 for main recipes, 25 for subagents)
+**Subagent configuration precedence (highest to lowest):**
+
+1. The `delegate` tool's `max_turns` argument.
+2. The child recipe's `settings.max_turns`.
+3. `GOOSE_SUBAGENT_MAX_TURNS` in the environment or configuration file.
+4. `GOOSE_MAX_TURNS` in the environment or configuration file.
+5. The default of 1000.
 
 **Common use cases:** Limit execution time for automated workflows, prevent runaway subagents, control resource usage in scheduled jobs.
+
+For subagents, `goose_provider` and `goose_model` in `settings` take precedence over the `GOOSE_SUBAGENT_PROVIDER` and `GOOSE_SUBAGENT_MODEL` environment variables.
 
 #### Example Settings Configuration
 

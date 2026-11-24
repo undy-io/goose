@@ -48,7 +48,7 @@ In your first session, goose prompts you to [set up an LLM (Large Language Model
         | New Session in Current Directory | `Cmd+N` | `Ctrl+N` |
         | New Session in Current Directory (Same Window) | `Cmd+T` | `Ctrl+T` |
         | New Session in Different Directory | `Cmd+O` | `Ctrl+O` |
-        | Toggle Sidebar | `Cmd+B` | `Ctrl+B` |
+        | Toggle Sidebar | `Cmd+/` | `Ctrl+/` |
         | Open Settings | `Cmd+,` | `Ctrl+,` |
         | Focus goose Window | `Cmd+Option+G` | `Ctrl+Alt+G` |
         | Keep goose Window Always on Top | `Cmd+Shift+T` | `Ctrl+Shift+T` |
@@ -105,6 +105,18 @@ In your first session, goose prompts you to [set up an LLM (Large Language Model
 
         ```sh
         goose session --name react-migration
+        ```
+
+        To rename an existing session, use the `session rename` subcommand:
+
+        ```sh
+        goose session rename --session-id 20260213_9 --new-name my-new-name
+        ```
+
+        If you omit the session ID, goose will prompt you to select a session interactively:
+
+        ```sh
+        goose session rename --new-name my-new-name
         ```
 
         If you want to confirm the session name, run:
@@ -321,17 +333,6 @@ Sessions created in goose Desktop can be resumed in the CLI and vice versa. All 
 :::tip Create New Sessions for New Tasks
 While you can resume sessions, we recommend creating new sessions for new tasks to reduce the chance of [doom spiraling](/docs/troubleshooting/known-issues#stuck-in-a-loop-or-unresponsive).
 :::
-
-### Resume Project-Based Sessions
-
-<Tabs groupId="interface">
-    <TabItem value="ui" label="goose Desktop" default>
-        Project-based sessions are only available through the CLI.
-    </TabItem>
-    <TabItem value="cli" label="goose CLI">
-        You can use the [`project`](/docs/guides/goose-cli-commands#project) and [`projects`](/docs/guides/goose-cli-commands#projects) commands to start or resume sessions from a project, which is a tracked working directory with session metadata.
-    </TabItem>
-</Tabs>
 
 ## Duplicate Sessions
 

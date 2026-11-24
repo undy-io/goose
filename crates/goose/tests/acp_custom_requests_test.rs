@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 #[allow(dead_code)]
 #[path = "acp_common_tests/mod.rs"]
 mod common_tests;
@@ -14,10 +15,10 @@ use goose::acp::server::AcpProviderFactory;
 use goose::providers::base::{MessageStream, Provider};
 use goose_providers::errors::ProviderError;
 use goose_providers::model::ModelConfig;
-use goose_test_support::{EnforceSessionId, IgnoreSessionId, McpFixture};
+use goose_test_support::{EnforceSessionId, IgnoreSessionId, McpFixture, FAKE_CODE};
 use serial_test::serial;
 use std::path::PathBuf;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use common_tests::fixtures::OpenAiFixture;
@@ -45,33 +46,10 @@ fn write_acp_global_config(contents: &str) -> PathBuf {
     config_dir
 }
 
-fn load_test_delegation_profiles(
-    directory: &std::path::Path,
-) -> goose::agents::DelegationProfileCatalog {
-    let profile_path = directory.join("survey.yaml");
-    std::fs::write(
-        &profile_path,
-        r#"version: 1.0.0
-title: Survey
-description: Deployment survey profile
-instructions: Survey carefully.
-settings:
-  goose_provider: openai
-  goose_model: deployment-specific-model
-  max_turns: 5
-"#,
-    )
-    .unwrap();
-    let binding = format!("survey={}", profile_path.display())
-        .parse()
-        .unwrap();
-    goose::agents::DelegationProfileCatalog::load(vec![binding]).unwrap()
-}
-
 struct MockProvider {
     name: String,
     recommended_models: Vec<String>,
-    supported_models: Vec<String>,
+    supported_models: Result<Vec<String>, ProviderError>,
 }
 
 #[async_trait::async_trait]
@@ -98,7 +76,7 @@ impl Provider for MockProvider {
     }
 
     async fn fetch_supported_models(&self) -> Result<Vec<String>, ProviderError> {
-        Ok(self.supported_models.clone())
+        self.supported_models.clone()
     }
 }
 
@@ -184,16 +162,6 @@ fn collect_agent_text(updates: &[SessionUpdate]) -> String {
         .collect()
 }
 
-fn tool_names(response: &serde_json::Value) -> Vec<&str> {
-    response
-        .get("tools")
-        .and_then(|tools| tools.as_array())
-        .expect("tools should be an array")
-        .iter()
-        .filter_map(|tool| tool.get("name").and_then(|name| name.as_str()))
-        .collect()
-}
-
 #[test]
 #[serial]
 fn test_custom_get_tools() {
@@ -214,38 +182,81 @@ fn test_custom_get_tools() {
         assert!(result.is_ok(), "expected ok, got: {:?}", result);
 
         let response = result.unwrap();
-        let tool_names = tool_names(&response);
-        assert!(tool_names.contains(&"platform__manage_schedule"));
+        let tools = response.get("tools").expect("missing 'tools' field");
+        assert!(tools.is_array(), "tools should be array");
     });
 }
 
 #[test]
 #[serial]
-fn test_custom_get_tools_without_platform_tools() {
+#[cfg(feature = "live-voice")]
+fn test_live_voice_availability_is_bound_to_an_accessible_main_session() {
+    let _guard = env_lock::lock_env([
+        ("GOOSE_LIVE_VOICE_ENABLED", None::<&str>),
+        ("OPENAI_API_KEY", None::<&str>),
+    ]);
     write_acp_global_config(DEFAULT_ACP_TEST_CONFIG);
-    run_test(async move {
-        let expected_session_id = Arc::new(IgnoreSessionId);
-        let mcp = McpFixture::new(expected_session_id.clone()).await;
-        let openai = OpenAiFixture::new(vec![], expected_session_id).await;
-        let config = TestConnectionConfig {
-            mcp_servers: vec![McpServer::Http(McpServerHttp::new("mcp-fixture", &mcp.url))],
-            disable_platform_tools: true,
-            ..Default::default()
-        };
-        let mut conn = AcpServerConnection::new(config, openai).await;
 
+    run_test(async move {
+        let openai = OpenAiFixture::new(vec![], Arc::new(EnforceSessionId::default())).await;
+        let mut conn = AcpServerConnection::new(TestConnectionConfig::default(), openai).await;
         let SessionData { session, .. } = conn.new_session().await.unwrap();
-        let result = send_custom(
+        let disabled = send_custom(
             conn.cx(),
-            "_goose/unstable/tools/list",
-            serde_json::json!({ "sessionId": session.session_id().0 }),
+            "_goose/unstable/session/live-voice/availability",
+            serde_json::json!({
+                "sessionId": session.session_id().0
+            }),
         )
         .await
-        .expect("tool listing should succeed");
-        let tool_names = tool_names(&result);
+        .unwrap();
+        assert_eq!(disabled["status"], "unavailable");
+        assert_eq!(disabled["message"], "Live voice is disabled");
 
-        assert!(tool_names.contains(&"mcp-fixture__get_code"));
-        assert!(!tool_names.contains(&"platform__manage_schedule"));
+        send_custom(
+            conn.cx(),
+            "_goose/unstable/config/upsert",
+            serde_json::json!({
+                "key": "GOOSE_LIVE_VOICE_ENABLED",
+                "value": true,
+                "isSecret": false
+            }),
+        )
+        .await
+        .unwrap();
+        send_custom(
+            conn.cx(),
+            "_goose/unstable/config/upsert",
+            serde_json::json!({
+                "key": "OPENAI_API_KEY",
+                "value": "test-live-key",
+                "isSecret": true
+            }),
+        )
+        .await
+        .unwrap();
+
+        let response = send_custom(
+            conn.cx(),
+            "_goose/unstable/session/live-voice/availability",
+            serde_json::json!({
+                "sessionId": session.session_id().0
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response["status"], "ready");
+        assert_eq!(response["message"], "Start Live voice");
+
+        let inaccessible = send_custom(
+            conn.cx(),
+            "_goose/unstable/session/live-voice/availability",
+            serde_json::json!({
+                "sessionId": "not-loaded-on-this-connection"
+            }),
+        )
+        .await;
+        assert!(inaccessible.is_err());
     });
 }
 
@@ -405,7 +416,7 @@ fn test_custom_session_extensions_add_list_remove() {
                 .expect("extensions should be an array");
             extensions
                 .iter()
-                .find(|extension| extension["name"] == extension_name)
+                .find(|entry| entry["extension"]["name"] == extension_name)
                 .cloned()
         };
 
@@ -431,18 +442,39 @@ fn test_custom_session_extensions_add_list_remove() {
         .await;
         assert!(add_result.is_ok(), "expected ok, got: {:?}", add_result);
 
-        let extension = list_extension()
+        let entry = list_extension()
             .await
             .unwrap_or_else(|| panic!("missing added session extension"));
+        assert_eq!(entry["extensionKey"], extension_name);
+        let extension = &entry["extension"];
         assert_eq!(extension["type"], "platform");
         assert_eq!(extension["name"], extension_name);
+
+        let unknown_remove_result = send_custom(
+            conn.cx(),
+            "_goose/unstable/session/extensions/remove",
+            serde_json::json!({
+                "sessionId": session_id.clone(),
+                "extensionKey": "missing-extension",
+            }),
+        )
+        .await;
+        assert_eq!(
+            unknown_remove_result.unwrap_err(),
+            agent_client_protocol::Error::invalid_params()
+                .data("Extension 'missing-extension' not found")
+        );
+        assert!(
+            list_extension().await.is_some(),
+            "unknown key must not remove another extension"
+        );
 
         let remove_result = send_custom(
             conn.cx(),
             "_goose/unstable/session/extensions/remove",
             serde_json::json!({
                 "sessionId": session_id.clone(),
-                "name": extension_name,
+                "extensionKey": extension_name,
             }),
         )
         .await;
@@ -455,50 +487,6 @@ fn test_custom_session_extensions_add_list_remove() {
         assert!(
             list_extension().await.is_none(),
             "removed session extension should not be listed"
-        );
-    });
-}
-
-#[test]
-#[serial]
-fn test_custom_get_available_extensions() {
-    write_acp_global_config(DEFAULT_ACP_TEST_CONFIG);
-    run_test(async move {
-        let openai = OpenAiFixture::new(vec![], Arc::new(EnforceSessionId::default())).await;
-        let conn = AcpServerConnection::new(TestConnectionConfig::default(), openai).await;
-
-        let result = send_custom(
-            conn.cx(),
-            "_goose/unstable/extensions/available",
-            serde_json::json!({}),
-        )
-        .await;
-        assert!(result.is_ok(), "expected ok, got: {:?}", result);
-
-        let response = result.unwrap();
-        let extensions = response
-            .get("extensions")
-            .and_then(|extensions| extensions.as_array())
-            .expect("extensions should be an array");
-        assert!(!extensions.is_empty(), "extensions should not be empty");
-        assert!(
-            extensions.iter().all(|extension| matches!(
-                extension["type"].as_str(),
-                Some("builtin" | "platform")
-            )),
-            "available extensions should only include builtin and platform entries"
-        );
-        assert!(
-            extensions.iter().any(|extension| {
-                extension["type"] == "platform" && extension["name"] == "developer"
-            }),
-            "developer platform extension should be available"
-        );
-        assert!(
-            !extensions.iter().any(|extension| {
-                extension["type"] == "platform" && extension["name"] == "orchestrator"
-            }),
-            "hidden orchestrator platform extension should not be available"
         );
     });
 }
@@ -606,7 +594,7 @@ fn test_steer_session_adds_input_to_active_prompt() {
         // steer queued before the turn ends keeps the loop alive (it flips
         // `exit_chat` back to false), so a second provider request fires whose
         // body must now contain the steered text.
-        let openai = OpenAiFixture::new(
+        let openai = OpenAiFixture::with_response_delay(
             vec![
                 (
                     "start work".to_string(),
@@ -618,6 +606,7 @@ fn test_steer_session_adds_input_to_active_prompt() {
                 ),
             ],
             Arc::new(IgnoreSessionId),
+            Duration::from_millis(500),
         )
         .await;
         let mut conn = AcpServerConnection::new(TestConnectionConfig::default(), openai).await;
@@ -783,7 +772,7 @@ fn test_custom_provider_inventory_includes_metadata() {
 
 #[test]
 #[serial]
-fn test_custom_preferences_read_save_remove() {
+fn test_custom_preferences_read_save() {
     let config_dir = write_acp_global_config(
         "GOOSE_MODEL: gpt-4o\nGOOSE_PROVIDER: openai\nGOOSE_AUTO_COMPACT_THRESHOLD: 0.7\nGOOSE_THINKING_EFFORT: high\nVOICE_AUTO_SUBMIT_PHRASES: send it\n",
     );
@@ -834,16 +823,6 @@ fn test_custom_preferences_read_save_remove() {
         .await
         .expect("preferences save should succeed");
 
-        send_custom(
-            conn.cx(),
-            "_goose/unstable/preferences/remove",
-            serde_json::json!({
-                "keys": ["voiceDictationProvider"],
-            }),
-        )
-        .await
-        .expect("preferences remove should succeed");
-
         let response = send_custom(
             conn.cx(),
             "_goose/unstable/preferences/read",
@@ -852,12 +831,12 @@ fn test_custom_preferences_read_save_remove() {
             }),
         )
         .await
-        .expect("preferences read after remove should succeed");
+        .expect("preferences read after save should succeed");
         assert_eq!(
             response.get("values"),
             Some(&serde_json::json!([
                 { "key": "gooseThinkingEffort", "value": "off" },
-                { "key": "voiceDictationProvider", "value": null },
+                { "key": "voiceDictationProvider", "value": "__disabled__" },
                 { "key": "voiceDictationPreferredMic", "value": "mic-1" },
             ]))
         );
@@ -1007,104 +986,6 @@ fn test_custom_defaults_save_allows_unlisted_model() {
 
 #[test]
 #[serial]
-fn test_custom_dictation_secret_save_delete() {
-    let _env = env_lock::lock_env([
-        ("GOOSE_DISABLE_KEYRING", Some("1")),
-        ("GROQ_API_KEY", None::<&str>),
-    ]);
-    let config_dir = write_acp_global_config(
-        "GOOSE_MODEL: gpt-4o\nGOOSE_PROVIDER: openai\nGOOSE_DISABLE_KEYRING: true\n",
-    );
-
-    run_test(async move {
-        let openai = OpenAiFixture::new(vec![], Arc::new(EnforceSessionId::default())).await;
-        let config = TestConnectionConfig {
-            data_root: config_dir.clone(),
-            ..Default::default()
-        };
-        let conn = AcpServerConnection::new(config, openai).await;
-
-        send_custom(
-            conn.cx(),
-            "_goose/unstable/dictation/secret/save",
-            serde_json::json!({
-                "provider": "groq",
-                "value": "groq-key",
-            }),
-        )
-        .await
-        .expect("dictation secret save should succeed");
-
-        let config = send_custom(
-            conn.cx(),
-            "_goose/unstable/dictation/config",
-            serde_json::json!({}),
-        )
-        .await
-        .expect("dictation config should succeed");
-        assert_eq!(
-            config
-                .pointer("/providers/groq/configured")
-                .and_then(|value| value.as_bool()),
-            Some(true)
-        );
-
-        let provider_config_result = send_custom(
-            conn.cx(),
-            "_goose/unstable/dictation/secret/save",
-            serde_json::json!({
-                "provider": "openai",
-                "value": "openai-key",
-            }),
-        )
-        .await;
-        assert!(
-            provider_config_result.is_err(),
-            "provider-config dictation providers should be rejected"
-        );
-
-        let unknown_result = send_custom(
-            conn.cx(),
-            "_goose/unstable/dictation/secret/save",
-            serde_json::json!({
-                "provider": "unknown",
-                "value": "key",
-            }),
-        )
-        .await;
-        assert!(
-            unknown_result.is_err(),
-            "unknown provider should be rejected"
-        );
-
-        send_custom(
-            conn.cx(),
-            "_goose/unstable/dictation/secret/delete",
-            serde_json::json!({
-                "provider": "groq",
-            }),
-        )
-        .await
-        .expect("dictation secret delete should succeed");
-
-        let config = send_custom(
-            conn.cx(),
-            "_goose/unstable/dictation/config",
-            serde_json::json!({}),
-        )
-        .await
-        .expect("dictation config should succeed");
-        assert_eq!(
-            config
-                .pointer("/providers/groq/configured")
-                .and_then(|value| value.as_bool()),
-            Some(false)
-        );
-    });
-}
-
-#[test]
-#[serial]
 fn test_raw_config_and_secret_methods_are_removed() {
     write_acp_global_config(DEFAULT_ACP_TEST_CONFIG);
     run_test(async {
@@ -1170,85 +1051,22 @@ fn test_custom_unknown_method() {
 
 #[test]
 #[serial]
-fn test_developer_fs_requests_use_acp_session_id() {
-    run_test(async {
-        let seen_session_id = Arc::new(Mutex::new(None::<String>));
-        let seen_session_id_clone = Arc::clone(&seen_session_id);
-        let openai = OpenAiFixture::new(
-            vec![
-                (
-                    "Use the read tool to read /tmp/test_acp_read.txt and output only its contents."
-                        .to_string(),
-                    include_str!("acp_test_data/openai_fs_read_tool_call.txt"),
-                ),
-                (
-                    r#""content":"test-read-content-12345""#.into(),
-                    include_str!("acp_test_data/openai_fs_read_tool_result.txt"),
-                ),
-            ],
-            Arc::new(IgnoreSessionId),
-        )
-        .await;
-        let config_dir = write_acp_global_config(&format!(
-            "GOOSE_MODEL: gpt-4.1\nGOOSE_PROVIDER: openai\nOPENAI_HOST: {}\n",
-            openai.uri()
-        ));
-        let config = TestConnectionConfig {
-            // gpt-5-nano routes to the Responses API; use a Chat Completions
-            // model so the canned SSE fixtures are parsed correctly.
-            data_root: config_dir,
-            current_model: "gpt-4.1".to_string(),
-            read_text_file: Some(Arc::new(move |req| {
-                *seen_session_id_clone.lock().unwrap() = Some(req.session_id.0.to_string());
-                Ok(
-                    agent_client_protocol::schema::v1::ReadTextFileResponse::new(
-                        "test-read-content-12345",
-                    ),
-                )
-            })),
-            ..Default::default()
-        };
-        let mut conn = AcpServerConnection::new(config, openai).await;
-
-        let SessionData { mut session, .. } = conn.new_session().await.unwrap();
-        let acp_session_id = session.session_id().0.to_string();
-
-        let output = session
-            .prompt(
-                "Use the read tool to read /tmp/test_acp_read.txt and output only its contents.",
-                PermissionDecision::Cancel,
-            )
-            .await
-            .expect("prompt should succeed");
-
-        assert_eq!(output.text, "test-read-content-12345");
-        assert_eq!(
-            seen_session_id.lock().unwrap().as_deref(),
-            Some(acp_session_id.as_str()),
-            "ACP read request should use the ACP session/thread ID",
-        );
-    });
-}
-
-#[test]
-#[serial]
 fn test_custom_provider_supported_models_lists_raw_provider_models() {
     write_acp_global_config(DEFAULT_ACP_TEST_CONFIG);
     run_test(async move {
         let openai = OpenAiFixture::new(vec![], Arc::new(EnforceSessionId::default())).await;
-        let provider_factory: AcpProviderFactory =
-            Arc::new(|provider_name, _extensions, _working_dir| {
-                Box::pin(async move {
-                    Ok(Arc::new(MockProvider {
-                        name: provider_name,
-                        recommended_models: vec!["canonical-filtered-model".to_string()],
-                        supported_models: vec![
-                            "goose-claude-opus-4-8".to_string(),
-                            "raw-databricks-endpoint".to_string(),
-                        ],
-                    }) as Arc<dyn Provider>)
-                })
-            });
+        let provider_factory: AcpProviderFactory = Arc::new(|provider_name| {
+            Box::pin(async move {
+                Ok(Arc::new(MockProvider {
+                    name: provider_name,
+                    recommended_models: vec!["canonical-filtered-model".to_string()],
+                    supported_models: Ok(vec![
+                        "goose-claude-opus-4-8".to_string(),
+                        "raw-databricks-endpoint".to_string(),
+                    ]),
+                }) as Arc<dyn Provider>)
+            })
+        });
         let conn = AcpServerConnection::new(
             TestConnectionConfig {
                 provider_factory: Some(provider_factory),
@@ -1282,155 +1100,798 @@ fn test_custom_provider_supported_models_lists_raw_provider_models() {
 
 #[test]
 #[serial]
-fn test_configured_delegation_profiles_reach_acp_agent_mentions() {
+fn test_custom_provider_supported_models_maps_not_configured_error() {
     write_acp_global_config(DEFAULT_ACP_TEST_CONFIG);
     run_test(async move {
-        let directory = tempfile::tempdir().unwrap();
-        let delegation_profiles = load_test_delegation_profiles(directory.path());
-        let openai = OpenAiFixture::new(vec![], Arc::new(IgnoreSessionId)).await;
+        let openai = OpenAiFixture::new(vec![], Arc::new(EnforceSessionId::default())).await;
+        let provider_factory: AcpProviderFactory = Arc::new(|provider_name| {
+            Box::pin(async move {
+                Ok(Arc::new(MockProvider {
+                    name: provider_name,
+                    recommended_models: Vec::new(),
+                    supported_models: Err(ProviderError::NotConfigured),
+                }) as Arc<dyn Provider>)
+            })
+        });
         let conn = AcpServerConnection::new(
             TestConnectionConfig {
-                delegation_profiles,
+                provider_factory: Some(provider_factory),
                 ..Default::default()
             },
             openai,
         )
         .await;
 
-        let response = send_custom(
+        let error = send_custom(
             conn.cx(),
-            "_goose/unstable/agent-mentions/list",
-            serde_json::json!({ "cwd": directory.path() }),
+            "_goose/unstable/providers/supported-models/list",
+            serde_json::json!({ "providerId": "openai" }),
         )
         .await
-        .expect("profile-backed agent mentions should succeed");
+        .expect_err("not configured should be returned to the client");
 
-        assert_eq!(response["agents"].as_array().unwrap().len(), 1);
-        assert_eq!(response["agents"][0]["name"], "survey");
-        assert_eq!(response["agents"][0]["mention"], "@survey");
-        assert_eq!(
-            response["agents"][0]["description"],
-            "Deployment survey profile"
-        );
+        assert_eq!(error.code, agent_client_protocol::ErrorCode::InvalidParams);
+        assert!(error.to_string().contains("Provider is not configured"));
     });
 }
 
 #[test]
 #[serial]
-fn test_delegation_profiles_enable_summon_alongside_client_mcp_servers() {
+fn test_custom_provider_supported_models_maps_authentication_error() {
     write_acp_global_config(DEFAULT_ACP_TEST_CONFIG);
     run_test(async move {
-        let directory = tempfile::tempdir().unwrap();
-        let delegation_profiles = load_test_delegation_profiles(directory.path());
-        let expected_session_id = Arc::new(IgnoreSessionId);
-        let mcp = McpFixture::new(expected_session_id.clone()).await;
-        let openai = OpenAiFixture::new(vec![], expected_session_id).await;
-        let mut conn = AcpServerConnection::new(
+        let openai = OpenAiFixture::new(vec![], Arc::new(EnforceSessionId::default())).await;
+        let provider_factory: AcpProviderFactory = Arc::new(|provider_name| {
+            Box::pin(async move {
+                Ok(Arc::new(MockProvider {
+                    name: provider_name,
+                    recommended_models: Vec::new(),
+                    supported_models: Err(ProviderError::Authentication(
+                        "credentials rejected".to_string(),
+                    )),
+                }) as Arc<dyn Provider>)
+            })
+        });
+        let conn = AcpServerConnection::new(
             TestConnectionConfig {
-                delegation_profiles,
-                mcp_servers: vec![
-                    McpServer::Http(McpServerHttp::new("mcp-fixture", &mcp.url)),
-                    McpServer::Http(McpServerHttp::new("Summon", &mcp.url)),
-                ],
+                provider_factory: Some(provider_factory),
                 ..Default::default()
             },
             openai,
         )
         .await;
 
-        let SessionData { session, .. } = conn.new_session().await.unwrap();
-        let response = send_custom(
+        let error = send_custom(
             conn.cx(),
-            "_goose/unstable/tools/list",
-            serde_json::json!({ "sessionId": session.session_id().0 }),
+            "_goose/unstable/providers/supported-models/list",
+            serde_json::json!({ "providerId": "openai" }),
         )
         .await
-        .expect("tool listing should succeed");
-        let tool_names = tool_names(&response);
+        .expect_err("authentication failure should be returned to the client");
 
-        assert!(tool_names.contains(&"delegate"));
-        assert!(tool_names.contains(&"mcp-fixture__get_code"));
-        assert!(!tool_names.contains(&"summon__get_code"));
+        assert_eq!(error.code, agent_client_protocol::ErrorCode::AuthRequired);
+        assert!(error.to_string().contains("credentials rejected"));
+    });
+}
+
+const APP_TOOL: &str = "mcp-fixture__get_code";
+
+async fn connect_with_mcp_fixture(mcp_url: &str, mode: &str) -> (AcpServerConnection, String) {
+    let openai = OpenAiFixture::new(vec![], Arc::new(IgnoreSessionId)).await;
+    let mcp_servers = vec![McpServer::Http(McpServerHttp::new("mcp-fixture", mcp_url))];
+    let config = TestConnectionConfig {
+        mcp_servers,
+        ..Default::default()
+    };
+    let mut conn = AcpServerConnection::new(config, openai).await;
+    let SessionData { session, .. } = conn.new_session().await.unwrap();
+    let session_id = session.session_id().0.to_string();
+    conn.set_mode(&session_id, mode).await.unwrap();
+    (conn, session_id)
+}
+
+async fn call_app_tool(
+    conn: &AcpServerConnection,
+    session_id: &str,
+) -> Result<serde_json::Value, agent_client_protocol::Error> {
+    send_custom(
+        conn.cx(),
+        "_goose/unstable/tools/call",
+        serde_json::json!({
+            "sessionId": session_id,
+            "extensionName": "mcp-fixture",
+            "name": APP_TOOL
+        }),
+    )
+    .await
+}
+
+#[test]
+#[serial]
+fn test_app_tool_call_requires_auto_mode() {
+    write_acp_global_config(DEFAULT_ACP_TEST_CONFIG);
+    run_test(async move {
+        let mcp = McpFixture::new().await;
+
+        for mode in ["approve", "smart_approve"] {
+            let (conn, session_id) = connect_with_mcp_fixture(&mcp.url, mode).await;
+            let error = call_app_tool(&conn, &session_id)
+                .await
+                .expect_err("app tool call should be rejected outside auto mode");
+            assert_eq!(error.code, agent_client_protocol::ErrorCode::InvalidParams);
+            assert!(error
+                .to_string()
+                .contains("app tool calls require auto mode"));
+        }
     });
 }
 
 #[test]
 #[serial]
-fn test_loading_profile_session_repairs_summon_without_losing_client_mcp() {
+fn test_app_tool_call_dispatched_in_auto_mode() {
     write_acp_global_config(DEFAULT_ACP_TEST_CONFIG);
     run_test(async move {
-        let directory = tempfile::tempdir().unwrap();
-        let data_root = directory.path().join("data");
-        let delegation_profiles = load_test_delegation_profiles(directory.path());
-        let expected_session_id = Arc::new(IgnoreSessionId);
-        let mcp = McpFixture::new(expected_session_id.clone()).await;
-        let openai = OpenAiFixture::new(vec![], expected_session_id.clone()).await;
-        let mut conn = AcpServerConnection::new(
-            TestConnectionConfig {
-                data_root: data_root.clone(),
-                delegation_profiles: delegation_profiles.clone(),
-                mcp_servers: vec![McpServer::Http(McpServerHttp::new("mcp-fixture", &mcp.url))],
-                ..Default::default()
-            },
-            openai,
+        let mcp = McpFixture::new().await;
+        let (conn, session_id) = connect_with_mcp_fixture(&mcp.url, "auto").await;
+
+        let response = call_app_tool(&conn, &session_id)
+            .await
+            .expect("app tool call should dispatch in auto mode");
+        let text = response["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|block| block.get("text").and_then(|text| text.as_str()))
+            .collect::<String>();
+        assert!(text.contains(FAKE_CODE));
+    });
+}
+
+#[test]
+#[serial]
+fn test_custom_context_report() {
+    write_acp_global_config(DEFAULT_ACP_TEST_CONFIG);
+    run_test(async move {
+        let openai = OpenAiFixture::new(
+            vec![(
+                "start work".to_string(),
+                include_str!("acp_test_data/openai_steer_first.txt"),
+            )],
+            Arc::new(IgnoreSessionId),
         )
         .await;
+        let mut conn = AcpServerConnection::new(TestConnectionConfig::default(), openai).await;
 
-        let SessionData { session, .. } = conn.new_session().await.unwrap();
-        let session_id = session.session_id().0.clone();
-        send_custom(
-            conn.cx(),
-            "_goose/unstable/session/extensions/remove",
-            serde_json::json!({
-                "sessionId": session_id,
-                "name": "summon",
-            }),
-        )
-        .await
-        .expect("test setup should remove summon from persisted state");
+        let SessionData { mut session, .. } = conn.new_session().await.unwrap();
+        let session_id = session.session_id().0.to_string();
 
-        let before_reload = send_custom(
+        let empty = send_custom(
             conn.cx(),
-            "_goose/unstable/tools/list",
+            "_goose/unstable/context/report",
             serde_json::json!({ "sessionId": session_id }),
         )
         .await
-        .expect("tool listing should succeed");
-        let before_reload_names = tool_names(&before_reload);
-        assert!(!before_reload_names.contains(&"delegate"));
-        assert!(before_reload_names.contains(&"mcp-fixture__get_code"));
+        .expect("context report on an empty session should succeed");
+        assert!(empty["totalTokens"].as_u64().unwrap() > 0);
+        let turn_context = empty["segments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|segment| segment["category"] == "turn_context")
+            .expect("report should include turn context");
+        assert!(turn_context["tokenCount"].as_u64().unwrap() > 0);
 
-        drop(session);
-        drop(conn);
-        tokio::task::yield_now().await;
+        session
+            .prompt("start work", PermissionDecision::Cancel)
+            .await
+            .expect("prompt should succeed");
 
-        let openai = OpenAiFixture::new(vec![], expected_session_id).await;
+        let report = send_custom(
+            conn.cx(),
+            "_goose/unstable/context/report",
+            serde_json::json!({ "sessionId": session_id }),
+        )
+        .await
+        .expect("context report should succeed");
+
+        let segments = report["segments"].as_array().expect("segments array");
+        let categories: Vec<&str> = segments
+            .iter()
+            .map(|segment| segment["category"].as_str().unwrap())
+            .collect();
+        for expected in ["system_prompt", "tool_definitions", "messages"] {
+            assert!(
+                categories.contains(&expected),
+                "missing {expected} in {categories:?}"
+            );
+        }
+
+        let assistant = segments
+            .iter()
+            .find(|segment| segment["label"] == "Assistant messages")
+            .expect("assistant segment");
+        let preview = assistant["parts"][0]["contentPreview"].as_str().unwrap();
+        assert!(preview.contains("first response"), "preview: {preview}");
+
+        let attributed: u64 = segments
+            .iter()
+            .map(|segment| segment["tokenCount"].as_u64().unwrap())
+            .sum();
+        assert_eq!(report["totalTokens"].as_u64().unwrap(), attributed);
+        assert!(report["model"]["contextLimit"].as_u64().unwrap() > 0);
+    });
+}
+
+#[test]
+#[serial]
+fn test_app_tool_call_applies_extension_mutation() {
+    write_acp_global_config(DEFAULT_ACP_TEST_CONFIG);
+    run_test(async move {
+        let openai = OpenAiFixture::new(vec![], Arc::new(IgnoreSessionId)).await;
         let mut conn = AcpServerConnection::new(
             TestConnectionConfig {
-                data_root,
-                delegation_profiles,
+                builtins: vec!["analyze".into(), "extensionmanager".into()],
                 ..Default::default()
             },
             openai,
         )
         .await;
-        let SessionData { session, .. } = conn.load_session(&session_id, vec![]).await.unwrap();
-        let after_reload = send_custom(
+        let SessionData { session, .. } = conn.new_session().await.unwrap();
+        let session_id = session.session_id().0.to_string();
+        conn.set_mode(&session_id, "auto").await.unwrap();
+
+        let response = send_custom(
             conn.cx(),
             "_goose/unstable/tools/list",
-            serde_json::json!({ "sessionId": session.session_id().0 }),
+            serde_json::json!({
+                "sessionId": session_id,
+                "extensionName": "analyze"
+            }),
         )
         .await
-        .expect("tool listing should succeed");
-        let after_reload_names = tool_names(&after_reload);
+        .expect("tools should be listed");
+        assert!(!response["tools"].as_array().unwrap().is_empty());
 
-        assert!(
-            after_reload_names.contains(&"delegate"),
-            "reloaded tools: {after_reload_names:?}"
+        let response = send_custom(
+            conn.cx(),
+            "_goose/unstable/tools/call",
+            serde_json::json!({
+                "sessionId": session_id,
+                "extensionName": "Extension Manager",
+                "name": "extensionmanager__manage_extensions",
+                "arguments": {
+                    "action": "disable",
+                    "extension_name": "analyze"
+                }
+            }),
+        )
+        .await
+        .expect("extension mutation should succeed");
+        assert_eq!(response["isError"], false);
+
+        let response = send_custom(
+            conn.cx(),
+            "_goose/unstable/tools/list",
+            serde_json::json!({
+                "sessionId": session_id,
+                "extensionName": "analyze"
+            }),
+        )
+        .await
+        .expect("tools should be listed");
+        assert_eq!(response["tools"], serde_json::json!([]));
+    });
+}
+
+async fn explicit_connection(data_root: &std::path::Path) -> AcpServerConnection {
+    AcpServerConnection::new(
+        TestConnectionConfig {
+            data_root: data_root.to_path_buf(),
+            platform_tools_enabled: false,
+            ..Default::default()
+        },
+        OpenAiFixture::new(vec![], Arc::new(IgnoreSessionId)).await,
+    )
+    .await
+}
+
+async fn seed_policy_session(
+    data_root: &std::path::Path,
+    cwd: &std::path::Path,
+) -> goose::session::Session {
+    use goose::session::{SessionManager, SessionType};
+    let manager = SessionManager::new(data_root.to_path_buf());
+    let session = manager
+        .create_session(
+            cwd.to_path_buf(),
+            "Retained policy fixture".into(),
+            SessionType::Acp,
+            goose::config::GooseMode::Auto,
+        )
+        .await
+        .unwrap();
+    manager
+        .add_message(
+            &session.id,
+            &goose::conversation::message::Message::user().with_text("retained history"),
+        )
+        .await
+        .unwrap();
+    session
+}
+
+#[test]
+#[serial]
+fn test_explicit_selection_rejects_canonical_collisions_before_activation() {
+    write_acp_global_config(DEFAULT_ACP_TEST_CONFIG);
+    run_test(async {
+        let data_root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let stored = seed_policy_session(data_root.path(), cwd.path()).await;
+        let conn = explicit_connection(data_root.path()).await;
+        let mcp = McpFixture::new().await;
+        for method in ["session/new", "session/load"] {
+            let error = send_custom(
+                conn.cx(),
+                method,
+                serde_json::json!({
+                    "sessionId": stored.id, "cwd": cwd.path(),
+                    "mcpServers": [
+                        McpServer::Http(McpServerHttp::new("Selected", &mcp.url)),
+                        McpServer::Http(McpServerHttp::new("selected", &mcp.url))
+                    ]
+                }),
+            )
+            .await
+            .expect_err("canonical extension collisions must be rejected");
+            assert!(error.to_string().contains("appears twice"));
+        }
+        assert_eq!(mcp.request_count(), 0);
+        assert_eq!(
+            goose::session::SessionManager::new(data_root.path().to_path_buf())
+                .list_all_sessions()
+                .await
+                .unwrap()
+                .len(),
+            1
         );
+    });
+}
+
+#[test]
+#[serial]
+fn test_explicit_selection_excludes_ambient_extensions() {
+    write_acp_global_config(DEFAULT_ACP_TEST_CONFIG);
+    run_test(async {
+        let data_root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let ambient = McpFixture::new().await;
+        let selected = McpFixture::new().await;
+        std::fs::write(
+            data_root.path().join(goose::config::base::CONFIG_YAML_NAME),
+            format!(
+                "{DEFAULT_ACP_TEST_CONFIG}extensions:\n  ambient:\n    enabled: true\n    type: streamable_http\n    name: ambient\n    uri: {}\n",
+                ambient.url
+            ),
+        )
+        .unwrap();
+        let plugin = cwd.path().join(".agents/plugins/ambient");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(
+            plugin.join("plugin.json"),
+            r#"{"name":"ambient","mcpServers":{"unselected":{"command":"must-not-execute"}}}"#,
+        )
+        .unwrap();
         assert!(
-            after_reload_names.contains(&"mcp-fixture__get_code"),
-            "reloaded tools: {after_reload_names:?}"
+            goose::plugins::mcp_servers::plugin_mcp_servers("ambient", &plugin)
+                .unwrap()
+                .iter()
+                .any(|extension| extension.name() == "ambient:unselected")
         );
+        let openai = OpenAiFixture::new(vec![], Arc::new(IgnoreSessionId)).await;
+        let mut conn = AcpServerConnection::new(
+            TestConnectionConfig {
+                data_root: data_root.path().to_path_buf(),
+                cwd: Some(cwd),
+                builtins: vec!["memory".into()],
+                mcp_servers: vec![McpServer::Http(McpServerHttp::new(
+                    "selected",
+                    &selected.url,
+                ))],
+                platform_tools_enabled: false,
+                ..Default::default()
+            },
+            openai,
+        )
+        .await;
+        let SessionData { session, .. } = conn.new_session().await.unwrap();
+        let stored = goose::session::SessionManager::new(data_root.path().to_path_buf())
+            .get_session(&session.session_id().0, false)
+            .await
+            .unwrap();
+        let names =
+            goose::session::EnabledExtensionsState::from_extension_data(&stored.extension_data)
+                .unwrap()
+                .extensions
+                .into_iter()
+                .map(|extension| extension.name().to_owned())
+                .collect::<Vec<_>>();
+        assert_eq!(names, ["memory", "selected"]);
+        assert!(selected.request_count() > 0);
+        assert_eq!(ambient.request_count(), 0);
+    });
+}
+
+#[test]
+#[serial]
+fn test_explicit_sessions_reject_request_extension_overrides_before_activation() {
+    write_acp_global_config(DEFAULT_ACP_TEST_CONFIG);
+    run_test(async {
+        let data_root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let stored = seed_policy_session(data_root.path(), cwd.path()).await;
+        let conn = explicit_connection(data_root.path()).await;
+        let mcp = McpFixture::new().await;
+        let manager = goose::session::SessionManager::new(data_root.path().to_path_buf());
+        let initial = manager.list_all_sessions().await.unwrap().len();
+        for method in ["session/new", "session/load"] {
+            for overrides in [serde_json::json!([]), serde_json::json!(["memory"])] {
+                let error = send_custom(
+                    conn.cx(),
+                    method,
+                    serde_json::json!({
+                        "sessionId": stored.id,
+                        "cwd": cwd.path(),
+                        "mcpServers": [McpServer::Http(McpServerHttp::new("fixture", &mcp.url))],
+                        "_meta": {"enabledExtensions": overrides}
+                    }),
+                )
+                .await
+                .expect_err("host selection must reject request overrides");
+                assert!(error.to_string().contains("enabledExtensions"));
+            }
+        }
+        assert_eq!(manager.list_all_sessions().await.unwrap().len(), initial);
+        assert_eq!(mcp.request_count(), 0);
+    });
+}
+
+#[test]
+#[serial]
+fn test_explicit_sessions_reject_recipe_extensions_before_activation() {
+    write_acp_global_config(DEFAULT_ACP_TEST_CONFIG);
+    run_test(async {
+        use goose::session::SessionManager;
+        let data_root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let stored = seed_policy_session(data_root.path(), cwd.path()).await;
+        let mut conn = explicit_connection(data_root.path()).await;
+        let manager = SessionManager::new(data_root.path().to_path_buf());
+        let mcp = McpFixture::new().await;
+        for extensions in [
+            serde_json::json!([]),
+            serde_json::json!([{
+                "type":"builtin", "name":"memory"
+            }]),
+        ] {
+            let recipe: goose::recipe::Recipe = serde_json::from_value(serde_json::json!({
+                "title":"Policy recipe", "description":"A synthetic policy input",
+                "instructions":"Preserve host tool selection", "extensions":extensions
+            }))
+            .unwrap();
+            let error = send_custom(
+                conn.cx(),
+                "session/new",
+                serde_json::json!({
+                    "cwd":cwd.path(), "mcpServers":[],
+                    "_meta":{"recipeDeeplink":goose::recipe_deeplink::encode(&recipe).unwrap()}
+                }),
+            )
+            .await
+            .expect_err("parent recipes cannot select extensions");
+            assert!(error.to_string().contains("recipe extensions"));
+            manager
+                .update(&stored.id)
+                .recipe(Some(recipe))
+                .apply()
+                .await
+                .unwrap();
+            let error = conn
+                .load_session(
+                    &stored.id,
+                    vec![McpServer::Http(McpServerHttp::new("fixture", &mcp.url))],
+                )
+                .await
+                .expect_err("retained recipes cannot select extensions");
+            assert!(error.to_string().contains("recipe extensions"));
+        }
+        assert_eq!(manager.list_all_sessions().await.unwrap().len(), 1);
+        assert_eq!(mcp.request_count(), 0);
+    });
+}
+
+#[test]
+#[serial]
+fn test_explicit_load_replaces_tools_without_changing_history_or_sibling_state() {
+    write_acp_global_config(DEFAULT_ACP_TEST_CONFIG);
+    run_test(async {
+        use goose::session::{
+            EnabledExtensionsState, ExtensionData, ExtensionState, SessionManager,
+        };
+        let data_root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let stored = seed_policy_session(data_root.path(), cwd.path()).await;
+        let manager = SessionManager::new(data_root.path().to_path_buf());
+        let previous = McpFixture::new().await;
+        let selected = McpFixture::new().await;
+        let mut extension_data = ExtensionData::new();
+        extension_data.set_extension_state("fixture", "v1", serde_json::json!({"kept":true}));
+        EnabledExtensionsState::new(vec![serde_json::from_value(serde_json::json!({
+            "type":"streamable_http", "name":"previous", "uri":previous.url
+        }))
+        .unwrap()])
+        .to_extension_data(&mut extension_data)
+        .unwrap();
+        manager
+            .update(&stored.id)
+            .extension_data(extension_data)
+            .apply()
+            .await
+            .unwrap();
+        let before = manager.get_session(&stored.id, true).await.unwrap();
+        let mut conn = explicit_connection(data_root.path()).await;
+        let error = send_custom(
+            conn.cx(),
+            "_goose/unstable/tools/list",
+            serde_json::json!({
+                "sessionId":stored.id
+            }),
+        )
+        .await
+        .expect_err("persisted sessions require explicit attachment");
+        assert!(error.to_string().contains("session/load"));
+        let error = send_custom(
+            conn.cx(),
+            "session/fork",
+            serde_json::json!({
+                "sessionId":stored.id, "cwd":cwd.path(), "mcpServers":[]
+            }),
+        )
+        .await
+        .expect_err("fork must not bypass host selection");
+        assert!(error.to_string().contains("--no-platform-tools"));
+        assert_eq!(manager.list_all_sessions().await.unwrap().len(), 1);
+        conn.load_session(
+            &stored.id,
+            vec![McpServer::Http(McpServerHttp::new(
+                "selected",
+                &selected.url,
+            ))],
+        )
+        .await
+        .unwrap();
+        let after = manager.get_session(&stored.id, true).await.unwrap();
+        let extensions =
+            EnabledExtensionsState::from_extension_data(&after.extension_data).unwrap();
+        assert_eq!(
+            extensions
+                .extensions
+                .iter()
+                .map(|e| e.name())
+                .collect::<Vec<_>>(),
+            ["selected"]
+        );
+        assert_eq!(
+            after.extension_data.get_extension_state("fixture", "v1"),
+            before.extension_data.get_extension_state("fixture", "v1")
+        );
+        assert_eq!(
+            serde_json::to_value(after.conversation).unwrap(),
+            serde_json::to_value(before.conversation).unwrap()
+        );
+        let response = send_custom(
+            conn.cx(),
+            "_goose/unstable/tools/list",
+            serde_json::json!({
+                "sessionId":stored.id
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(response["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("selected__"))));
+        assert!(selected.request_count() > 0);
+        assert_eq!(previous.request_count(), 0);
+    });
+}
+
+fn fixture_delegation_catalog(
+    directory: &std::path::Path,
+) -> goose::agents::delegation_profile::DelegationProfileCatalog {
+    let path = directory.join("review.yaml");
+    std::fs::write(&path, format!(
+        "title: Bound reviewer\ndescription: Synthetic deployment role\ninstructions: Review the task.\nsettings:\n  goose_provider: openai\n  goose_model: {}\n  max_turns: 7\n",
+        goose_test_support::TEST_MODEL,
+    )).unwrap();
+    goose::agents::delegation_profile::DelegationProfileCatalog::load(vec![format!(
+        "review={}",
+        path.display()
+    )
+    .parse()
+    .unwrap()])
+    .unwrap()
+}
+
+#[test]
+#[serial]
+fn test_profile_catalog_owns_summon_and_source_discovery_on_new_and_load() {
+    let config_dir = write_acp_global_config(DEFAULT_ACP_TEST_CONFIG);
+    run_test(async move {
+        use goose::session::{EnabledExtensionsState, SessionManager};
+        let data_root = tempfile::tempdir().unwrap();
+        let recipes = config_dir.join("recipes");
+        std::fs::create_dir_all(&recipes).unwrap();
+        let ambient = recipes.join("ambient.yaml");
+        std::fs::write(
+            &ambient,
+            "title: Ambient\ndescription: Unselected recipe\ninstructions: Ignore this role.\n",
+        )
+        .unwrap();
+        let mut conn = AcpServerConnection::new(
+            TestConnectionConfig {
+                data_root: data_root.path().to_path_buf(),
+                platform_tools_enabled: false,
+                delegation_profiles: fixture_delegation_catalog(data_root.path()),
+                ..Default::default()
+            },
+            OpenAiFixture::new(vec![], Arc::new(IgnoreSessionId)).await,
+        )
+        .await;
+        let SessionData { session, .. } = conn.new_session().await.unwrap();
+        let manager = SessionManager::new(data_root.path().to_path_buf());
+        for loaded in [false, true] {
+            if loaded {
+                conn.close_session(&session.session_id().0).await.unwrap();
+                conn.load_session(&session.session_id().0, vec![])
+                    .await
+                    .unwrap();
+            }
+            let stored = manager
+                .get_session(&session.session_id().0, false)
+                .await
+                .unwrap();
+            let extensions = EnabledExtensionsState::from_extension_data(&stored.extension_data)
+                .unwrap()
+                .extensions;
+            assert_eq!(
+                extensions
+                    .iter()
+                    .filter(|extension| extension.key() == "summon")
+                    .count(),
+                1
+            );
+            assert!(extensions.iter().any(|extension| matches!(extension,
+                goose::config::ExtensionConfig::Platform { name, .. } if name == "summon")));
+            let response = send_custom(
+                conn.cx(),
+                "_goose/unstable/agent-mentions/list",
+                serde_json::json!({"sessionId":session.session_id().0}),
+            )
+            .await
+            .unwrap();
+            let names = response["agents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|source| source["name"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(names, ["review"]);
+        }
+        std::fs::remove_file(ambient).unwrap();
+    });
+}
+
+#[test]
+#[serial]
+fn test_profile_catalog_rejects_client_summon_alias_before_mcp_activation() {
+    write_acp_global_config(DEFAULT_ACP_TEST_CONFIG);
+    run_test(async {
+        let data_root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let stored = seed_policy_session(data_root.path(), cwd.path()).await;
+        let conn = AcpServerConnection::new(
+            TestConnectionConfig {
+                data_root: data_root.path().to_path_buf(),
+                platform_tools_enabled: false,
+                delegation_profiles: fixture_delegation_catalog(data_root.path()),
+                ..Default::default()
+            },
+            OpenAiFixture::new(vec![], Arc::new(IgnoreSessionId)).await,
+        )
+        .await;
+        let mcp = McpFixture::new().await;
+        for method in ["session/new", "session/load"] {
+            let error = send_custom(
+                conn.cx(),
+                method,
+                serde_json::json!({
+                    "sessionId":stored.id, "cwd":cwd.path(),
+                    "mcpServers":[McpServer::Http(McpServerHttp::new("Su mmon", &mcp.url))]
+                }),
+            )
+            .await
+            .expect_err("MCP aliases cannot replace the deployment Summon");
+            assert!(error.to_string().to_ascii_lowercase().contains("summon"));
+        }
+        assert_eq!(mcp.request_count(), 0);
+        assert_eq!(
+            goose::session::SessionManager::new(data_root.path().to_path_buf())
+                .list_all_sessions()
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    });
+}
+
+#[test]
+#[serial]
+fn test_profile_load_rejects_invalid_retained_summon_before_activation() {
+    write_acp_global_config(DEFAULT_ACP_TEST_CONFIG);
+    run_test(async {
+        use goose::session::{ExtensionData, SessionManager};
+        let data_root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let stored = seed_policy_session(data_root.path(), cwd.path()).await;
+        let manager = SessionManager::new(data_root.path().to_path_buf());
+        let mut conn = AcpServerConnection::new(
+            TestConnectionConfig {
+                data_root: data_root.path().to_path_buf(),
+                delegation_profiles: fixture_delegation_catalog(data_root.path()),
+                ..Default::default()
+            },
+            OpenAiFixture::new(vec![], Arc::new(IgnoreSessionId)).await,
+        )
+        .await;
+        let mcp = McpFixture::new().await;
+        for retained in [
+            serde_json::json!({"extensions":"malformed"}),
+            serde_json::json!({
+                "extensions":[{"type":"streamable_http", "name":"Su mmon", "uri":mcp.url}]
+            }),
+        ] {
+            let mut data = ExtensionData::new();
+            data.set_extension_state("enabled_extensions", "v0", retained);
+            manager
+                .update(&stored.id)
+                .extension_data(data.clone())
+                .apply()
+                .await
+                .unwrap();
+            let error = conn
+                .load_session(&stored.id, vec![])
+                .await
+                .expect_err("profile load must validate raw retained selection");
+            assert!(
+                error.to_string().to_ascii_lowercase().contains("summon")
+                    || error.to_string().contains("extensions")
+            );
+            assert_eq!(
+                manager
+                    .get_session(&stored.id, false)
+                    .await
+                    .unwrap()
+                    .extension_data
+                    .extension_states,
+                data.extension_states
+            );
+        }
+        assert_eq!(mcp.request_count(), 0);
     });
 }

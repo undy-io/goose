@@ -55,7 +55,7 @@ Browse and select from a wide range of options, including:
 - **Specialized models** optimized for different use cases
 
 :::tip Protip 
- Want the best of both worlds? Use a dedicated [planner model](/docs/guides/context-engineering/creating-plans) for complex strategy and a faster default model for execution. Pair this with `/plan` to get strong reasoning only when you need it—saving both time and credits.
+ Want the best of both worlds? Use a strong reasoning model for complex strategy and a faster default model for execution. See the [multi-model guide](/docs/guides/multi-model/) to get strong reasoning only when you need it, saving both time and credits.
 :::
 
 ---
@@ -64,7 +64,7 @@ Thank you to Tetrate for supporting open source and making AI development more a
 
 **What are you waiting for?** [Get started with goose](/)
 
-*Got questions?* Explore our [docs](/docs/category/guides), browse the [blog](/blog), or join the conversation in our [Discord](https://discord.gg/goose-oss) and [GitHub Discussions](https://github.com/aaif-goose/goose/discussions). We’d love to have you.
+*Got questions?* Explore our [docs](/docs/category/guides), browse the [blog](/blog), or join the conversation in our [Discord](https://discord.gg/n8R5VaWDAn) and [GitHub Discussions](https://github.com/aaif-goose/goose/discussions). We’d love to have you.
 
 <head>
   <meta property="og:title" content="Your First goose Experience Is On Us" />

@@ -2,7 +2,7 @@ import React, { memo, useMemo, useCallback, useState } from 'react';
 import { ProviderCard } from './subcomponents/ProviderCard';
 import CardContainer from './subcomponents/CardContainer';
 import ProviderConfigurationModal from './modal/ProviderConfigurationModal';
-import type { CustomProviderConfigDto } from '@aaif/goose-sdk';
+import type { CustomProviderConfigDto } from '@aaif/goose-acp-client';
 import type { ProviderDetails, UpdateCustomProviderRequest } from '../../../types/providers';
 import {
   acpCreateCustomProviderFromRequest,
@@ -97,13 +97,11 @@ function ProviderCards({
   isOnboarding,
   refreshProviders,
   setView,
-  onModelSelected,
 }: {
   providers: ProviderDetails[];
   isOnboarding: boolean;
-  refreshProviders?: () => void;
-  setView?: (view: View) => void;
-  onModelSelected?: (model?: string) => void;
+  refreshProviders: () => void;
+  setView: (view: View) => void;
 }) {
   const intl = useIntl();
   const [searchQuery, setSearchQuery] = useState('');
@@ -168,9 +166,7 @@ function ProviderCards({
       const providerId = editingProvider.id;
       setShowCustomProviderModal(false);
       setEditingProvider(null);
-      if (refreshProviders) {
-        refreshProviders();
-      }
+      refreshProviders();
       setSwitchModelProvider(providerId);
       setShowSwitchModelModal(true);
     },
@@ -184,9 +180,7 @@ function ProviderCards({
     setShowCustomProviderModal(false);
     setEditingProvider(null);
     setIsActiveProvider(false);
-    if (refreshProviders) {
-      refreshProviders();
-    }
+    refreshProviders();
   }, [editingProvider, refreshProviders]);
 
   const handleCloseModal = useCallback(() => {
@@ -197,17 +191,13 @@ function ProviderCards({
 
   const onCloseProviderConfig = useCallback(() => {
     setConfiguringProvider(null);
-    if (refreshProviders) {
-      refreshProviders();
-    }
+    refreshProviders();
   }, [refreshProviders]);
 
   const onProviderConfigured = useCallback(
     async (provider: ProviderDetails) => {
       setConfiguringProvider(null);
-      if (refreshProviders) {
-        await refreshProviders();
-      }
+      await refreshProviders();
       setSwitchModelProvider(provider.name);
       setShowSwitchModelModal(true);
     },
@@ -221,9 +211,7 @@ function ProviderCards({
   const handleSetView = useCallback(
     (view: View) => {
       setShowSwitchModelModal(false);
-      if (setView) {
-        setView(view);
-      }
+      setView(view);
     },
     [setView]
   );
@@ -233,9 +221,7 @@ function ProviderCards({
       const result = await acpCreateCustomProviderFromRequest(data);
       const providerId = result.provider_name;
       setShowCustomProviderModal(false);
-      if (refreshProviders) {
-        await refreshProviders();
-      }
+      await refreshProviders();
       setSwitchModelProvider(providerId);
       setShowSwitchModelModal(true);
     },
@@ -247,9 +233,10 @@ function ProviderCards({
   const providerCards = useMemo(() => {
     // providers needs to be an array
     const providersArray = Array.isArray(providers) ? providers : [];
-    // Sort providers alphabetically by display name
-    const sortedProviders = [...providersArray].sort((a, b) =>
-      a.metadata.display_name.localeCompare(b.metadata.display_name)
+    const sortedProviders = [...providersArray].sort(
+      (a, b) =>
+        Number(b.is_configured) - Number(a.is_configured) ||
+        a.metadata.display_name.localeCompare(b.metadata.display_name)
     );
     const filteredProviders = query
       ? sortedProviders.filter(
@@ -294,9 +281,10 @@ function ProviderCards({
     api_key: '',
     models: editingProvider.config.models ?? [],
     supports_streaming: editingProvider.config.supportsStreaming ?? true,
-    requires_auth: editingProvider.config.requiresAuth ?? true,
+    requires_auth: editingProvider.config.requiresAuth,
     headers: editingProvider.config.headers ?? undefined,
     catalog_provider_id: editingProvider.config.catalogProviderId ?? undefined,
+    toolshim: editingProvider.config.toolshim,
   };
 
   const editable = editingProvider ? editingProvider.isEditable : true;
@@ -355,7 +343,6 @@ function ProviderCards({
           sessionId={null}
           onClose={onCloseSwitchModelModal}
           setView={handleSetView}
-          onModelSelected={onModelSelected}
           initialProvider={switchModelProvider}
           titleOverride={intl.formatMessage(i18n.chooseModel)}
         />
@@ -369,13 +356,11 @@ export default function ProviderGrid({
   isOnboarding,
   refreshProviders,
   setView,
-  onModelSelected,
 }: {
   providers: ProviderDetails[];
   isOnboarding: boolean;
-  refreshProviders?: () => void;
-  setView?: (view: View) => void;
-  onModelSelected?: (model?: string) => void;
+  refreshProviders: () => void;
+  setView: (view: View) => void;
 }) {
   return (
     <ProviderCards
@@ -383,7 +368,6 @@ export default function ProviderGrid({
       isOnboarding={isOnboarding}
       refreshProviders={refreshProviders}
       setView={setView}
-      onModelSelected={onModelSelected}
     />
   );
 }

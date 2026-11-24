@@ -113,7 +113,6 @@ interface CreateEditRecipeModalProps {
   recipe?: Recipe;
   isCreateMode?: boolean;
   recipeId?: string | null;
-  onRecipeSaved?: (savedRecipeId: string) => void;
 }
 
 export default function CreateEditRecipeModal({
@@ -122,7 +121,6 @@ export default function CreateEditRecipeModal({
   recipe,
   isCreateMode = false,
   recipeId,
-  onRecipeSaved,
 }: CreateEditRecipeModalProps) {
   const intl = useIntl();
   const getInitialValues = React.useCallback((): RecipeFormData => {
@@ -183,7 +181,7 @@ export default function CreateEditRecipeModal({
 
   // Subscribe to form changes to update local state
   useEffect(() => {
-    return form.store.subscribe(() => {
+    const subscription = form.store.subscribe(() => {
       setTitle(form.state.values.title);
       setDescription(form.state.values.description);
       setInstructions(form.state.values.instructions);
@@ -196,6 +194,8 @@ export default function CreateEditRecipeModal({
       setExtensions(form.state.values.extensions);
       setSubRecipes(form.state.values.subRecipes);
     });
+
+    return () => subscription.unsubscribe();
   }, [form]);
   const [copied, setCopied] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
@@ -421,11 +421,7 @@ export default function CreateEditRecipeModal({
     try {
       const recipe = getCurrentRecipe();
 
-      const { id: savedRecipeId } = await saveRecipe(recipe, recipeId);
-
-      if (onRecipeSaved) {
-        onRecipeSaved(savedRecipeId);
-      }
+      await saveRecipe(recipe, recipeId);
 
       onClose(true);
 

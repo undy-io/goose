@@ -36,11 +36,27 @@ fn add_session_subrecipes(
     }
 }
 
-impl GooseAcpAgent {
+impl AcpConnection {
     pub(super) async fn on_list_agent_mentions(
         &self,
         req: ListAgentMentionsRequest,
     ) -> Result<ListAgentMentionsResponse, agent_client_protocol::Error> {
+        if !self.services.delegation_profiles.is_empty() {
+            let agents = self
+                .services
+                .delegation_profiles
+                .source_entries()
+                .into_iter()
+                .map(|source| AgentMention {
+                    mention: format!("@{}", source.name),
+                    name: source.name,
+                    description: source.description,
+                    source_type: source.source_type,
+                    source_path: Some(source.path),
+                })
+                .collect();
+            return Ok(ListAgentMentionsResponse { agents });
+        }
         let session = if let Some(session_id) = req
             .session_id
             .as_deref()
@@ -48,7 +64,8 @@ impl GooseAcpAgent {
             .filter(|session_id| !session_id.is_empty())
         {
             Some(
-                self.session_manager
+                self.services
+                    .session_manager
                     .get_session(session_id, false)
                     .await
                     .map_err(|_| {
@@ -75,22 +92,6 @@ impl GooseAcpAgent {
             return Err(agent_client_protocol::Error::invalid_params()
                 .data("Either cwd or sessionId is required"));
         };
-
-        if !self.delegation_profiles.is_empty() {
-            let agents = self
-                .delegation_profiles
-                .source_entries()
-                .into_iter()
-                .map(|source| AgentMention {
-                    mention: format!("@{}", source.name),
-                    name: source.name,
-                    description: source.description,
-                    source_type: source.source_type,
-                    source_path: Some(source.path),
-                })
-                .collect();
-            return Ok(ListAgentMentionsResponse { agents });
-        }
 
         let filesystem_sources =
             crate::agents::platform_extensions::summon::discover_filesystem_sources(&cwd);

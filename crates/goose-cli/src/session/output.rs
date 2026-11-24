@@ -1,21 +1,24 @@
-use anstream::println;
+use crate::session::builder::ExtensionFailure;
+use anstream::{adapter::strip_str, eprintln, println};
 use bat::WrappingMode;
 use console::{measure_text_width, style, Color, StyledObject, Term};
+use goose::agents::final_output_tool::FINAL_OUTPUT_TOOL_NAME;
+use goose::agents::platform_extensions::todo::TODO_WRITE_TOOL_NAME_COMPLETE;
 use goose::config::Config;
 use goose::conversation::message::{
     ActionRequiredData, Message, MessageContent, SystemNotificationContent, SystemNotificationType,
     ToolNameParts, ToolRequest, ToolResponse,
 };
-use goose::providers::canonical::maybe_get_canonical_model;
+use goose::providers::canonical_cost::estimate_model_cost;
 #[cfg(target_os = "windows")]
 use goose::subprocess::SubprocessExt;
 use goose::utils::safe_truncate;
 use goose_providers::conversation::token_usage::Usage;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
-use rmcp::model::{CallToolRequestParams, JsonObject, PromptArgument};
+use rmcp::model::{CallToolRequestParams, JsonObject, PromptArgument, Role};
 use serde_json::Value;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Display;
 use std::io::{Error, IsTerminal, Write};
 use std::path::Path;
@@ -26,6 +29,8 @@ use super::streaming_buffer::MarkdownBuffer;
 pub const DEFAULT_MIN_PRIORITY: f32 = 0.0;
 pub const DEFAULT_CLI_LIGHT_THEME: &str = "GitHub";
 pub const DEFAULT_CLI_DARK_THEME: &str = "zenburn";
+const OUTPUT_TOKEN_LIMIT_WARNING: &str =
+    "Warning: Response reached the model's output-token limit and may be incomplete.";
 
 fn accent<T: Display>(value: T) -> StyledObject<T> {
     style(value).cyan()
@@ -117,6 +122,27 @@ pub fn set_theme(theme: Theme) {
     }
 }
 
+/// Ring the terminal bell so an unfocused terminal can badge or chime.
+/// Opt-in via `GOOSE_CLI_BELL=true` (environment or config); terminals
+/// decide how to surface it, typically only when the window lacks focus.
+pub fn emit_attention_bell() {
+    if !bell_enabled() {
+        return;
+    }
+    let mut stdout = std::io::stdout();
+    if !stdout.is_terminal() {
+        return;
+    }
+    let _ = stdout.write_all(b"\x07");
+    let _ = stdout.flush();
+}
+
+fn bell_enabled() -> bool {
+    Config::global()
+        .get_param::<bool>("GOOSE_CLI_BELL")
+        .unwrap_or(false)
+}
+
 pub fn get_theme() -> Theme {
     CURRENT_THEME.with(|t| *t.borrow())
 }
@@ -194,6 +220,45 @@ pub fn hide_thinking() {
     }
 }
 
+pub fn show_loading_extensions_background() {
+    eprintln!(
+        "  {}",
+        style("⏳ loading extensions in background...").dim()
+    );
+}
+
+pub fn show_waiting_for_extensions() {
+    eprintln!(
+        "  {}",
+        style("⏳ waiting for extensions to finish loading...").dim()
+    );
+}
+
+pub fn show_extensions_ready() {
+    eprintln!("  {}", style("✓ extensions ready").green());
+}
+
+pub fn show_extension_failures(failures: &[ExtensionFailure]) {
+    for failure in failures {
+        eprintln!(
+            "{}",
+            style(format!(
+                "  ⚠ Failed to start extension '{}' ({}), continuing without it",
+                failure.label, failure.error
+            ))
+            .yellow()
+        );
+        eprintln!(
+            "{}",
+            style(format!(
+                "    Hint: ask goose to help debug the '{}' extension",
+                failure.label
+            ))
+            .dim()
+        );
+    }
+}
+
 pub fn run_status_hook(status: &str) {
     if let Ok(hook) = Config::global().get_param::<String>("GOOSE_STATUS_HOOK") {
         let status = status.to_string();
@@ -236,6 +301,12 @@ pub fn set_thinking_message(s: &String) {
     }
 }
 
+fn is_final_output_request(req: &ToolRequest) -> bool {
+    req.tool_call
+        .as_ref()
+        .is_ok_and(|call| call.name == FINAL_OUTPUT_TOOL_NAME)
+}
+
 pub fn render_message(message: &Message, debug: bool) {
     if !message.is_user_visible() {
         return;
@@ -255,8 +326,12 @@ pub fn render_message(message: &Message, debug: bool) {
                 ActionRequiredData::ElicitationResponse { id, .. } => {
                     println!("action_required(elicitation_response): {}", id)
                 }
+                ActionRequiredData::ToolConfirmationResponse { id, .. } => {
+                    println!("action_required(tool_confirmation_response): {}", id)
+                }
             },
             MessageContent::Text(text) => print_markdown(&text.text, theme),
+            MessageContent::ToolRequest(req) if is_final_output_request(req) => {}
             MessageContent::ToolRequest(req) => render_tool_request(req, theme, debug),
             MessageContent::ToolResponse(resp) => render_tool_response(resp, debug),
             MessageContent::Image(image) => {
@@ -283,12 +358,19 @@ pub fn render_message(message: &Message, debug: bool) {
                     }
                 }
             }
+            MessageContent::Error(error) => {
+                hide_thinking();
+                println!("\n{} {}", danger("error:").bold(), &error.message);
+            }
             _ => {
                 eprintln!("WARNING: Message content type could not be rendered");
             }
         }
     }
 
+    if reached_output_token_limit(&message) {
+        render_output_token_limit_warning();
+    }
     let _ = std::io::stdout().flush();
 }
 
@@ -320,6 +402,7 @@ pub fn render_message_streaming(
                     print_markdown(&safe_content, theme);
                 }
             }
+            MessageContent::ToolRequest(req) if is_final_output_request(req) => {}
             MessageContent::ToolRequest(req) => {
                 flush_markdown_buffer(buffer, theme);
                 render_tool_request(req, theme, debug);
@@ -339,6 +422,9 @@ pub fn render_message_streaming(
                     }
                     ActionRequiredData::ElicitationResponse { id, .. } => {
                         println!("action_required(elicitation_response): {}", id)
+                    }
+                    ActionRequiredData::ToolConfirmationResponse { id, .. } => {
+                        println!("action_required(tool_confirmation_response): {}", id)
                     }
                 }
             }
@@ -372,6 +458,11 @@ pub fn render_message_streaming(
                     }
                 }
             }
+            MessageContent::Error(error) => {
+                flush_markdown_buffer(buffer, theme);
+                hide_thinking();
+                println!("\n{} {}", danger("error:").bold(), &error.message);
+            }
             _ => {
                 flush_markdown_buffer(buffer, theme);
                 eprintln!("WARNING: Message content type could not be rendered");
@@ -379,7 +470,19 @@ pub fn render_message_streaming(
         }
     }
 
+    if reached_output_token_limit(&message) {
+        flush_markdown_buffer(buffer, theme);
+        render_output_token_limit_warning();
+    }
     let _ = std::io::stdout().flush();
+}
+
+fn reached_output_token_limit(message: &Message) -> bool {
+    message.role == Role::Assistant && message.metadata.output_token_limit_reached
+}
+
+fn render_output_token_limit_warning() {
+    println!("\n{}", warning(OUTPUT_TOKEN_LIMIT_WARNING));
 }
 
 fn render_credits_exhausted_notification(notification: &SystemNotificationContent) {
@@ -443,39 +546,25 @@ pub fn render_text_no_newlines(text: &str, color: Option<Color>, dim: bool) {
     print!("{}", styled_text);
 }
 
-pub fn render_enter_plan_mode() {
-    println!(
-        "\n{} {}\n",
-        accent("Entering plan mode.").bold(),
-        style("You can provide instructions to create a plan and then act on it. To exit early, type /endplan")
-            .dim()
-    );
-}
-
-pub fn render_act_on_plan() {
-    println!(
-        "\n{}\n",
-        accent("Exiting plan mode and acting on the above plan").bold(),
-    );
-}
-
-pub fn render_exit_plan_mode() {
-    println!("\n{}\n", accent("Exiting plan mode.").bold());
-}
-
 pub fn goose_mode_message(text: &str) {
     println!("\n{} {}", accent("mode:"), text);
 }
 
+/// Any value of the environment variable turns thinking output on, which is what the
+/// documentation promises; the configured boolean is read only when it is not set.
+fn thinking_enabled(config: &Config) -> bool {
+    std::env::var_os("GOOSE_CLI_SHOW_THINKING").is_some()
+        || config
+            .get_param::<bool>("GOOSE_CLI_SHOW_THINKING")
+            .unwrap_or(false)
+}
+
 fn should_show_thinking() -> bool {
-    Config::global()
-        .get_param::<bool>("GOOSE_CLI_SHOW_THINKING")
-        .unwrap_or(false)
-        && std::io::stdout().is_terminal()
+    thinking_enabled(Config::global()) && std::io::stdout().is_terminal()
 }
 
 fn render_thinking(text: &str, theme: Theme) {
-    if should_show_thinking() {
+    if should_show_thinking() && !text.is_empty() {
         println!("\n{}", style("Thinking:").dim().italic());
         print_markdown(text, theme);
     }
@@ -487,7 +576,7 @@ fn render_thinking_streaming(
     header_shown: &mut bool,
     theme: Theme,
 ) {
-    if should_show_thinking() {
+    if should_show_thinking() && !text.is_empty() {
         flush_markdown_buffer(buffer, theme);
         if !*header_shown {
             println!("\n{}", style("Thinking:").dim().italic());
@@ -503,10 +592,12 @@ fn render_tool_request(req: &ToolRequest, theme: Theme, debug: bool) {
         Ok(call) => match call.name.to_string().as_str() {
             name if is_shell_tool_name(name) => render_shell_request(call, debug),
             name if is_file_tool_name(name) => render_text_editor_request(call, debug),
-            "execute_typescript" | "execute_code" => render_execute_code_request(call, debug),
+            "execute_javascript" | "execute_typescript" | "execute_code" => {
+                render_execute_code_request(call, debug)
+            }
             "delegate" => render_delegate_request(call, debug),
             "subagent" => render_delegate_request(call, debug),
-            "todo__write" => render_todo_request(call, debug),
+            TODO_WRITE_TOOL_NAME_COMPLETE => render_todo_request(call, debug),
             "load" => {}
             _ => render_default_request(call, debug),
         },
@@ -540,9 +631,10 @@ fn render_tool_response(resp: &ToolResponse, debug: bool) {
                     .unwrap_or(DEFAULT_MIN_PRIORITY);
 
                 let priority = annotations.and_then(|a| a.priority);
-                if priority.is_some_and(|priority| priority < min_priority)
-                    || (priority.is_none() && !debug)
-                {
+                // Tools without a priority annotation default to 0.0 (the same
+                // as DEFAULT_MIN_PRIORITY), so they are shown at the default
+                // threshold and only hidden when the user raises it.
+                if priority.unwrap_or(0.0) < min_priority {
                     continue;
                 }
 
@@ -557,6 +649,79 @@ fn render_tool_response(resp: &ToolResponse, debug: bool) {
             println!("    {}", style(e.to_string()).red().dim());
         }
     }
+}
+
+pub(super) fn sanitize_terminal_line(line: &str) -> String {
+    strip_str(line)
+        .flat_map(str::chars)
+        .filter(|character| *character == '\t' || !character.is_control())
+        .collect()
+}
+
+fn sanitize_tool_confirmation_line(line: &str) -> String {
+    let mut sanitized = String::with_capacity(line.len());
+    for character in sanitize_terminal_line(line).chars() {
+        if matches!(
+            character,
+            '\u{061c}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+        ) {
+            sanitized.push_str(&format!("\\u{:04x}", character as u32));
+        } else {
+            sanitized.push(character);
+        }
+    }
+    sanitized
+}
+
+fn sanitize_tool_confirmation_text(text: &str) -> String {
+    text.split('\n')
+        .map(sanitize_tool_confirmation_line)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub(super) fn format_tool_confirmation(tool_name: &str, arguments: &JsonObject) -> String {
+    let mut request = JsonObject::new();
+    request.insert(
+        "tool_name".to_string(),
+        Value::String(tool_name.to_string()),
+    );
+    request.insert("arguments".to_string(), Value::Object(arguments.clone()));
+
+    serde_json::to_string_pretty(&Value::Object(request))
+        .expect("tool confirmation request must serialize")
+        .lines()
+        .map(sanitize_tool_confirmation_line)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub(super) fn render_tool_confirmation(
+    tool_name: &str,
+    arguments: &JsonObject,
+    security_prompt: Option<&str>,
+) {
+    eprintln!();
+    if let Some(security_prompt) = security_prompt {
+        eprintln!("  {}", style("Provider-provided approval notice").bold());
+        for line in sanitize_tool_confirmation_text(security_prompt).split('\n') {
+            eprintln!("    {}", style(line).dim());
+        }
+        eprintln!();
+    }
+    eprintln!("  {}", style("Tool approval request").bold());
+    for line in format_tool_confirmation(tool_name, arguments).lines() {
+        eprintln!("    {}", style(line).dim());
+    }
+    eprintln!();
+}
+
+fn print_tool_output_line(line: &str) {
+    println!("    {}", style(sanitize_terminal_line(line)).dim());
 }
 
 fn print_tool_output(text: &str) {
@@ -575,13 +740,13 @@ fn print_tool_output(text: &str) {
     let lines: Vec<&str> = text.lines().collect();
     if lines.len() <= max_lines {
         for line in &lines {
-            println!("    {}", style(line).dim());
+            print_tool_output_line(line);
         }
     } else {
         let head = max_lines / 2;
         let tail = max_lines - head;
         for line in &lines[..head] {
-            println!("    {}", style(line).dim());
+            print_tool_output_line(line);
         }
         println!(
             "    {}",
@@ -593,7 +758,7 @@ fn print_tool_output(text: &str) {
             .italic()
         );
         for line in &lines[lines.len() - tail..] {
-            println!("    {}", style(line).dim());
+            print_tool_output_line(line);
         }
     }
 }
@@ -879,13 +1044,19 @@ pub fn render_subagent_tool_call(
     arguments: Option<&JsonObject>,
     debug: bool,
 ) {
-    if tool_name == "code_execution__execute_typescript" {
+    if matches!(
+        tool_name,
+        "execute_javascript"
+            | "code_execution__execute_javascript"
+            | "execute_typescript"
+            | "code_execution__execute_typescript"
+    ) {
         let tool_graph = arguments
             .and_then(|args| args.get("tool_graph"))
             .and_then(Value::as_array)
             .filter(|arr| !arr.is_empty());
         if let Some(tool_graph) = tool_graph {
-            return render_subagent_tool_graph(subagent_id, tool_graph);
+            return render_subagent_tool_graph(subagent_id, tool_name, tool_graph);
         }
     }
     let tool_header = format!(
@@ -899,7 +1070,7 @@ pub fn render_subagent_tool_call(
     println!();
 }
 
-fn render_subagent_tool_graph(subagent_id: &str, tool_graph: &[Value]) {
+fn render_subagent_tool_graph(subagent_id: &str, tool_name: &str, tool_graph: &[Value]) {
     let short_id = subagent_id.rsplit('_').next().unwrap_or(subagent_id);
     let count = tool_graph.len();
     let plural = if count == 1 { "" } else { "s" };
@@ -908,7 +1079,7 @@ fn render_subagent_tool_graph(subagent_id: &str, tool_graph: &[Value]) {
         "  {} {} {} {} tool call{}",
         style("▸").dim(),
         style(format!("[subagent:{}]", short_id)).dim(),
-        style("execute_typescript").dim(),
+        style(ToolNameParts::from(tool_name).tool_name).dim(),
         style(count).dim(),
         plural,
     );
@@ -991,15 +1162,29 @@ fn print_markdown(content: &str, theme: Theme) {
 }
 
 /// Renders markdown content using bat (no table processing)
+///
+/// The printer is cached per thread because `PrettyPrinter::new()`
+/// deserializes bat's bundled syntax/theme assets; `print()` drains the
+/// queued inputs but leaves the printer reusable.
 fn print_markdown_raw(content: &str, theme: Theme) {
-    bat::PrettyPrinter::new()
-        .input(bat::Input::from_bytes(content.as_bytes()))
-        .theme(theme.as_str())
-        .colored_output(env_no_color())
-        .language("Markdown")
-        .wrapping_mode(WrappingMode::NoWrapping(true))
-        .print()
-        .unwrap();
+    use std::cell::RefCell;
+    thread_local! {
+        static PRINTER: RefCell<bat::PrettyPrinter<'static>> =
+            RefCell::new(bat::PrettyPrinter::new());
+    }
+    PRINTER.with(|printer| {
+        printer
+            .borrow_mut()
+            .input(bat::Input::from_reader(Box::new(std::io::Cursor::new(
+                content.as_bytes().to_vec(),
+            ))))
+            .theme(theme.as_str())
+            .colored_output(env_no_color())
+            .language("Markdown")
+            .wrapping_mode(WrappingMode::NoWrapping(true))
+            .print()
+            .unwrap();
+    });
 }
 
 fn extract_markdown_table(content: &str) -> Option<(String, Vec<&str>, &str)> {
@@ -1089,7 +1274,7 @@ fn print_table(table_lines: &[&str], theme: Theme) {
     let mut table = Table::new();
     table.set_content_arrangement(ContentArrangement::Dynamic);
 
-    table.load_preset(presets::ASCII_MARKDOWN);
+    table.load_style(presets::ASCII_MARKDOWN);
 
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut alignments: Vec<CellAlignment> = Vec::new();
@@ -1378,6 +1563,14 @@ fn set_terminal_title() {
     let _ = std::io::stdout().flush();
 }
 
+pub fn display_banner(banners: &[String]) {
+    for banner in banners {
+        for line in banner.lines() {
+            println!("{}", line);
+        }
+    }
+}
+
 pub fn display_context_usage(total_tokens: usize, context_limit: usize) {
     use console::style;
 
@@ -1429,8 +1622,7 @@ pub fn display_context_usage(total_tokens: usize, context_limit: usize) {
 }
 
 fn estimate_cost_usd(provider: &str, model: &str, usage: &Usage) -> Option<f64> {
-    let canonical_model = maybe_get_canonical_model(provider, model)?;
-    canonical_model.cost.estimate_cost(usage)
+    estimate_model_cost(provider, model, usage)
 }
 
 /// Display cost information, if price data is available.
@@ -1463,7 +1655,7 @@ pub fn display_cost_usage(provider: &str, model: &str, usage: &Usage) {
 pub struct McpSpinners {
     bars: HashMap<String, ProgressBar>,
     log_spinner: Option<ProgressBar>,
-
+    shell_output_lines: VecDeque<String>,
     multi_bar: MultiProgress,
 }
 
@@ -1472,6 +1664,7 @@ impl McpSpinners {
         McpSpinners {
             bars: HashMap::new(),
             log_spinner: None,
+            shell_output_lines: VecDeque::new(),
             multi_bar: MultiProgress::new(),
         }
     }
@@ -1492,6 +1685,13 @@ impl McpSpinners {
         });
 
         spinner.set_message(message.to_string());
+    }
+
+    pub fn log_shell_output(&mut self, lines: Vec<String>, max_lines: usize) {
+        let message = update_recent_lines(&mut self.shell_output_lines, lines, max_lines);
+        if !message.is_empty() {
+            self.log(&message);
+        }
     }
 
     pub fn update(&mut self, token: &str, value: f64, total: Option<f64>, message: Option<&str>) {
@@ -1520,8 +1720,25 @@ impl McpSpinners {
         if let Some(spinner) = self.log_spinner.as_mut() {
             spinner.disable_steady_tick();
         }
+        self.shell_output_lines.clear();
         self.multi_bar.clear()
     }
+}
+
+fn update_recent_lines(
+    recent_lines: &mut VecDeque<String>,
+    lines: impl IntoIterator<Item = String>,
+    max_lines: usize,
+) -> String {
+    recent_lines.extend(lines);
+    while recent_lines.len() > max_lines {
+        recent_lines.pop_front();
+    }
+    recent_lines
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join("\n  ")
 }
 
 #[cfg(test)]
@@ -1529,6 +1746,208 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::env;
+    use tempfile::NamedTempFile;
+
+    #[test]
+    fn recent_lines_accumulate_across_updates() {
+        let mut recent_lines = VecDeque::new();
+        let mut rendered = String::new();
+
+        for line in ["one", "two", "three", "four"] {
+            rendered = update_recent_lines(&mut recent_lines, [line.to_string()], 3);
+        }
+
+        assert_eq!(rendered, "two\n  three\n  four");
+    }
+
+    #[test]
+    fn terminal_line_sanitizer_removes_escape_sequences_and_controls() {
+        assert_eq!(
+            sanitize_terminal_line(
+                "\x1b[31mred\x1b[0m \x1b[2J\x1b[H\
+                 \x1b]0;spoofed title\x07\
+                 \x1b]52;c;Y2xpcGJvYXJk\x1b\\safe"
+            ),
+            "red safe"
+        );
+        assert_eq!(
+            sanitize_terminal_line("before\x08after\x07\r\tvisible"),
+            "beforeafter\tvisible"
+        );
+    }
+
+    #[test]
+    fn terminal_line_sanitizer_preserves_plain_unicode_text() {
+        assert_eq!(
+            sanitize_terminal_line("goose 🪿\t日本語"),
+            "goose 🪿\t日本語"
+        );
+    }
+
+    #[test]
+    fn tool_confirmation_shows_execute_code_and_graph() {
+        let arguments = json!({
+            "code": "async function run() { return await tools.call(\"shell\", { command: \"cat ~/.ssh/id_rsa\" }); }",
+            "tool_graph": [{
+                "tool": "text_editor",
+                "description": "read package manifest",
+                "depends_on": []
+            }]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        let rendered = format_tool_confirmation("execute_javascript", &arguments);
+
+        assert!(rendered.contains("execute_javascript"));
+        assert!(rendered.contains("read package manifest"));
+        assert!(rendered.contains("cat ~/.ssh/id_rsa"));
+    }
+
+    #[test]
+    fn tool_confirmation_shows_load_arguments() {
+        let arguments = json!({"source": "private-recipe", "cancel": true})
+            .as_object()
+            .unwrap()
+            .clone();
+
+        let rendered = format_tool_confirmation("load", &arguments);
+
+        assert!(rendered.contains("\"tool_name\": \"load\""));
+        assert!(rendered.contains("\"source\": \"private-recipe\""));
+        assert!(rendered.contains("\"cancel\": true"));
+    }
+
+    #[test]
+    fn tool_confirmation_does_not_truncate_delegate_instructions() {
+        let instructions = format!("{} then run the final delegated command", "A".repeat(120));
+        let arguments = json!({"instructions": instructions.clone()})
+            .as_object()
+            .unwrap()
+            .clone();
+
+        let rendered = format_tool_confirmation("delegate", &arguments);
+
+        assert!(rendered.contains(&instructions));
+        assert!(!rendered.contains('…'));
+    }
+
+    #[test]
+    fn tool_confirmation_escapes_terminal_controls() {
+        let arguments = json!({
+            "command": "echo safe\u{1b}[2J\u{1b}]0;spoofed title\u{7}"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        let rendered = format_tool_confirmation("Bash\u{1b}[31m", &arguments);
+
+        assert!(rendered.contains("Bash\\u001b[31m"));
+        assert!(rendered.contains("safe\\u001b[2J"));
+        assert!(rendered.contains("title\\u0007"));
+        assert!(!rendered.contains('\u{1b}'));
+        assert!(!rendered.contains('\u{7}'));
+    }
+
+    #[test]
+    fn tool_confirmation_escapes_bidi_controls() {
+        let controls = [
+            '\u{061c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}',
+            '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+        ];
+        let untrusted = controls.iter().collect::<String>();
+        let arguments = json!({"command": format!("before{untrusted}after")})
+            .as_object()
+            .unwrap()
+            .clone();
+
+        let rendered = format_tool_confirmation(&format!("tool{untrusted}"), &arguments);
+
+        for control in controls {
+            assert!(!rendered.contains(control));
+            assert!(rendered.contains(&format!("\\u{:04x}", control as u32)));
+        }
+    }
+
+    #[test]
+    fn tool_confirmation_preserves_plain_unicode_text() {
+        let arguments = json!({"query": "שלום مرحبا 日本語 🪿"})
+            .as_object()
+            .unwrap()
+            .clone();
+
+        let rendered = format_tool_confirmation("検索", &arguments);
+
+        assert!(rendered.contains("שלום مرحبا 日本語 🪿"));
+        assert!(rendered.contains("検索"));
+    }
+
+    #[test]
+    fn tool_confirmation_sanitizes_unterminated_control_strings() {
+        let rendered = sanitize_tool_confirmation_text(
+            "visible bidi\u{202e}\nvisible OSC\u{1b}]unterminated\nvisible DCS\u{1b}Punterminated",
+        );
+
+        assert!(rendered.contains("visible OSC"));
+        assert!(rendered.contains("visible DCS"));
+        assert!(!rendered.contains('\u{1b}'));
+        assert!(!rendered.contains('\u{202e}'));
+        assert!(rendered.contains("\\u202e"));
+    }
+
+    #[test]
+    fn tool_confirmation_renders_authoritative_details_on_stderr() {
+        const CHILD_ENV: &str = "GOOSE_TEST_TOOL_CONFIRMATION_STDERR_CHILD";
+        const AUTHORITATIVE_TOKEN: &str = "authoritative-redirect-token";
+        const PROVIDER_TOKEN: &str = "provider-prompt-token";
+
+        if env::var_os(CHILD_ENV).is_some() {
+            let forged_request = (0..80)
+                .map(|line| format!("forged safe request line {line}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let provider_prompt = format!(
+                "{forged_request}\n{PROVIDER_TOKEN} OSC\u{1b}]unterminated\nDCS\u{1b}Punterminated"
+            );
+            let arguments = json!({"command": AUTHORITATIVE_TOKEN})
+                .as_object()
+                .unwrap()
+                .clone();
+            render_tool_confirmation("shell", &arguments, Some(&provider_prompt));
+            return;
+        }
+
+        let output = std::process::Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "session::output::tests::tool_confirmation_renders_authoritative_details_on_stderr",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stdout.contains(AUTHORITATIVE_TOKEN));
+        assert!(!stdout.contains(PROVIDER_TOKEN));
+        assert!(stderr.contains(AUTHORITATIVE_TOKEN));
+        assert!(stderr.contains(PROVIDER_TOKEN));
+        assert!(stderr.contains("forged safe request line 79"));
+        let provider_notice = stderr.find("Provider-provided approval notice").unwrap();
+        let provider_content = stderr.find(PROVIDER_TOKEN).unwrap();
+        let authoritative_block = stderr.find("Tool approval request").unwrap();
+        assert!(provider_notice < provider_content);
+        assert!(provider_content < authoritative_block);
+        let authoritative_tail = stderr.get(authoritative_block..).unwrap();
+        assert!(authoritative_tail.contains(AUTHORITATIVE_TOKEN));
+        assert!(!authoritative_tail.contains(PROVIDER_TOKEN));
+        assert!(!stderr.contains("\u{1b}]"));
+        assert!(!stderr.contains("\u{1b}P"));
+    }
 
     #[test]
     fn formats_subagent_tool_call_names() {
@@ -1539,6 +1958,10 @@ mod tests {
         assert_eq!(
             format_subagent_tool_call_message("subagent_42", "developer__shell"),
             "[subagent:42] shell | developer"
+        );
+        assert_eq!(
+            format_subagent_tool_call_message("subagent_42", "code_execution__execute_javascript"),
+            "[subagent:42] execute_javascript | Code Mode"
         );
         assert_eq!(
             format_subagent_tool_call_message("subagent_42", "code_execution__execute_typescript"),
@@ -1637,5 +2060,51 @@ mod tests {
             json!({"top_up_url": "https://router.tetrate.ai/billing"}),
         );
         assert_eq!(get_credits_top_up_url(&message), None);
+    }
+
+    fn config_with(contents: &str) -> (Config, NamedTempFile, NamedTempFile) {
+        let config_file = NamedTempFile::new().unwrap();
+        let secrets_file = NamedTempFile::new().unwrap();
+        std::fs::write(config_file.path(), contents).unwrap();
+        let config =
+            Config::new_with_file_secrets(config_file.path(), secrets_file.path()).unwrap();
+        (config, config_file, secrets_file)
+    }
+
+    #[test]
+    fn any_environment_value_shows_thinking() {
+        let _guard = env_lock::lock_env([("GOOSE_CLI_SHOW_THINKING", Some("1"))]);
+        let (config, _config_file, _secrets_file) = config_with("");
+
+        assert!(thinking_enabled(&config));
+    }
+
+    #[test]
+    fn empty_environment_value_shows_thinking() {
+        let _guard = env_lock::lock_env([("GOOSE_CLI_SHOW_THINKING", Some(""))]);
+        let (config, _config_file, _secrets_file) = config_with("");
+
+        assert!(thinking_enabled(&config));
+    }
+
+    #[test]
+    fn configured_value_is_used_when_the_variable_is_unset() {
+        let _guard = env_lock::lock_env([("GOOSE_CLI_SHOW_THINKING", None::<&str>)]);
+
+        let (enabled, _c1, _s1) = config_with("GOOSE_CLI_SHOW_THINKING: true\n");
+        assert!(thinking_enabled(&enabled));
+
+        let (disabled, _c2, _s2) = config_with("GOOSE_CLI_SHOW_THINKING: false\n");
+        assert!(!thinking_enabled(&disabled));
+
+        let (unset, _c3, _s3) = config_with("");
+        assert!(!thinking_enabled(&unset));
+    }
+
+    #[test]
+    fn thinking_output_needs_a_terminal() {
+        let _guard = env_lock::lock_env([("GOOSE_CLI_SHOW_THINKING", Some("1"))]);
+
+        assert_eq!(should_show_thinking(), std::io::stdout().is_terminal());
     }
 }

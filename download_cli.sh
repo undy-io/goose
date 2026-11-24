@@ -7,7 +7,7 @@ set -eu
 # This script downloads the latest stable 'goose' CLI binary from GitHub releases
 # and installs it to your system.
 #
-# Supported OS: macOS (darwin), Linux, Windows (MSYS2/Git Bash/WSL)
+# Supported OS: macOS (darwin), Linux, Windows (MSYS2/Git Bash/WSL), Android (Termux)
 # Supported Architectures: x86_64, arm64
 #
 # Usage:
@@ -98,6 +98,10 @@ else
   # If explicit Windows-like shells/variables are present (MSYS/Cygwin), treat as windows.
   if [[ "${WINDIR:-}" ]] || [[ "${windir:-}" ]] || [[ "$OSTYPE" == "msys" ]] || [[ "$OSTYPE" == "cygwin" ]]; then
     OS="windows"
+  elif [[ -n "${TERMUX_VERSION:-}" ]]; then
+    # Termux on Android: treat as Linux before the Windows mount heuristic,
+    # since /d may exist on Android and would incorrectly match as Windows.
+    OS="linux"
   elif [[ -f "/proc/version" ]] && grep -q "Microsoft\|WSL" /proc/version 2>/dev/null; then
     # WSL is a Linux environment regardless of the current working directory.
     # The PWD (e.g. /mnt/c/) does not change the kernel — always install Linux.
@@ -152,6 +156,12 @@ detect_linux_musl() {
 
   return 1
 }
+
+# Termux on Android: the musl portable build is the best fit (no system-keyring, no local-inference).
+if [ "$OS" = "linux" ] && [ -n "${TERMUX_VERSION:-}" ] && [ -z "$GOOSE_LINUX_VARIANT" ]; then
+  echo "Termux detected (v$TERMUX_VERSION). Using musl portable build."
+  GOOSE_LINUX_VARIANT="musl"
+fi
 
 if [ "$OS" = "linux" ] && [ -z "$GOOSE_LINUX_VARIANT" ]; then
   if detect_linux_musl; then
@@ -242,7 +252,7 @@ if ! curl -sLf "$DOWNLOAD_URL" --output "$FILE"; then
 fi
 
 # Create a temporary directory for extraction
-TMP_DIR="/tmp/goose_install_$RANDOM"
+TMP_DIR="${TMPDIR:-/tmp}/goose_install_$RANDOM"
 if ! mkdir -p "$TMP_DIR"; then
   echo "Error: Could not create temporary extraction directory"
   exit 1
@@ -382,6 +392,58 @@ if [[ ":$PATH:" != *":$GOOSE_BIN_DIR:"* ]]; then
   else
     SHELL_NAME=$(basename "$SHELL")
 
+    # Appends an export line to a file only if that file does not already
+    # put $GOOSE_BIN_DIR on the PATH, so re-running the installer is idempotent.
+    # Only active (non-comment) lines that set PATH and contain the directory
+    # as a complete path entry count; a commented-out old export or a longer
+    # sibling path (e.g. ".local/bin-old") must not suppress the append.
+    GOOSE_BIN_DIR_RE=$(printf '%s' "$GOOSE_BIN_DIR" | sed 's/[.[\*^$()+?{|]/\\&/g')
+    add_path_line() {
+      file="$1"
+      line="$2"
+      mkdir -p "$(dirname "$file")"
+      if [ -f "$file" ] && grep -v '^[[:space:]]*#' "$file" | grep -i "path" | grep -Eq "(^|[=:\"' ])$GOOSE_BIN_DIR_RE([:\"' ]|\$)"; then
+        echo "$file already references $GOOSE_BIN_DIR, skipping."
+      else
+        echo "$line" >> "$file"
+        echo "Added \$GOOSE_BIN_DIR to $file"
+      fi
+    }
+
+    # Pick the file(s) to update for the user's login shell.
+    # POSIX_LOGIN_FILE is read by login shells, desktop launchers, ssh, cron;
+    # RC_FILE (when set) is read by interactive shells.
+    EXPORT_LINE="export PATH=\"$GOOSE_BIN_DIR:\$PATH\""
+    case "$SHELL_NAME" in
+    bash)
+      # Bash login shells read the first existing file of ~/.bash_profile,
+      # ~/.bash_login, ~/.profile — mirror that lookup order here.
+      if [ -f "$HOME/.bash_profile" ]; then
+        POSIX_LOGIN_FILE="$HOME/.bash_profile"
+      elif [ -f "$HOME/.bash_login" ]; then
+        POSIX_LOGIN_FILE="$HOME/.bash_login"
+      else
+        POSIX_LOGIN_FILE="$HOME/.profile"
+      fi
+      RC_FILE="$HOME/.bashrc"
+      ;;
+    zsh)
+      POSIX_LOGIN_FILE=""
+      RC_FILE="$HOME/.zshrc"
+      ;;
+    fish)
+      POSIX_LOGIN_FILE=""
+      # fish reads config from $XDG_CONFIG_HOME/fish when that is set.
+      RC_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish"
+      EXPORT_LINE="fish_add_path \"$GOOSE_BIN_DIR\""
+      ;;
+    *)
+      # sh, dash, and anything else POSIX-ish: ~/.profile is the standard file.
+      POSIX_LOGIN_FILE="$HOME/.profile"
+      RC_FILE=""
+      ;;
+    esac
+
     echo ""
     echo "The \$GOOSE_BIN_DIR is not in your PATH."
 
@@ -404,16 +466,23 @@ if [[ ":$PATH:" != *":$GOOSE_BIN_DIR:"* ]]; then
 
       case "$choice" in
       1)
-        RC_FILE="$HOME/.${SHELL_NAME}rc"
-        echo "Adding \$GOOSE_BIN_DIR to $RC_FILE..."
-        echo "export PATH=\"$GOOSE_BIN_DIR:\$PATH\"" >> "$RC_FILE"
-        echo "Done! Reload your shell or run 'source $RC_FILE' to apply changes."
+        if [ -n "$POSIX_LOGIN_FILE" ]; then
+          add_path_line "$POSIX_LOGIN_FILE" "$EXPORT_LINE"
+        fi
+        if [ -n "$RC_FILE" ]; then
+          add_path_line "$RC_FILE" "$EXPORT_LINE"
+        fi
+        echo "Done! Start a new shell or log in again to apply changes."
         ;;
       2)
         echo ""
-        echo "Add it to your PATH by editing ~/.${SHELL_NAME}rc or similar:"
-        echo "    export PATH=\"$GOOSE_BIN_DIR:\$PATH\""
-        echo "Then reload your shell (e.g. 'source ~/.${SHELL_NAME}rc') to apply changes."
+        if [ -n "$POSIX_LOGIN_FILE" ] && [ -n "$RC_FILE" ]; then
+          echo "Add it to your PATH by adding this line to $POSIX_LOGIN_FILE and $RC_FILE:"
+        else
+          echo "Add it to your PATH by adding this line to ${POSIX_LOGIN_FILE:-$RC_FILE}:"
+        fi
+        echo "    $EXPORT_LINE"
+        echo "Then start a new shell or log in again to apply changes."
         ;;
       *)
         echo "Invalid choice. Please add \$GOOSE_BIN_DIR to your PATH manually."

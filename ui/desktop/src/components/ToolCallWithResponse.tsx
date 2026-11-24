@@ -9,10 +9,10 @@ import {
   ToolRequestMessageContent,
   ToolResponseMessageContent,
   NotificationEvent,
+  LiveOutputNotificationParams,
   ToolConfirmationData,
 } from '../types/message';
 import { cn, snakeToTitleCase } from '../utils';
-import { LoadingStatus } from './ui/Dot';
 import { ChevronRight, ExternalLink } from 'lucide-react';
 import { TooltipWrapper } from './settings/providers/subcomponents/buttons/TooltipWrapper';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
@@ -21,6 +21,8 @@ import type { ContentBlock } from '../types/message';
 import McpAppRenderer from './McpApps/McpAppRenderer';
 import ToolApprovalButtons from './ToolApprovalButtons';
 import { defineMessages, useIntl } from '../i18n';
+
+type LoadingStatus = 'loading' | 'success' | 'error';
 
 const i18n = defineMessages({
   viewSubagentSession: {
@@ -67,6 +69,9 @@ type UiMeta = {
   ui?: {
     resourceUri?: string;
   };
+  extensionName?: string;
+  toolName?: string;
+  toolNameIsActual?: boolean;
   subagent_session_id?: string;
 };
 
@@ -136,6 +141,9 @@ function getSubagentSessionId(
 }
 
 function getToolResultContent(toolResult: Record<string, unknown>): ContentBlock[] {
+  if (toolResult.status === 'error') {
+    return typeof toolResult.error === 'string' ? [{ type: 'text', text: toolResult.error }] : [];
+  }
   if (toolResult.status !== 'success') {
     return [];
   }
@@ -153,6 +161,27 @@ interface McpAppWrapperProps {
   append?: (value: string) => void;
 }
 
+export function resolveMcpAppMetadata(
+  responseMeta: UiMeta | undefined
+): { resourceUri: string; extensionName: string; toolName: string } | null {
+  const resourceUri = responseMeta?.ui?.resourceUri;
+  const extensionName = responseMeta?.extensionName;
+  const toolName = responseMeta?.toolName;
+  if (resourceUri && extensionName && toolName) {
+    const legacyPrefix = `${extensionName}__`;
+    const actualToolName = responseMeta.toolNameIsActual
+      ? toolName
+      : toolName.startsWith(legacyPrefix)
+        ? toolName.slice(legacyPrefix.length)
+        : toolName;
+    if (actualToolName) {
+      return { resourceUri, extensionName, toolName: actualToolName };
+    }
+  }
+
+  return null;
+}
+
 function McpAppWrapper({
   toolRequest,
   toolResponse,
@@ -160,25 +189,12 @@ function McpAppWrapper({
   append,
 }: McpAppWrapperProps): React.ReactNode {
   const requestWithMeta = toolRequest as ToolRequestWithMeta;
-  let resourceUri = requestWithMeta._meta?.ui?.resourceUri;
-
-  if (!resourceUri && toolResponse) {
-    const resultWithMeta = toolResponse.toolResult as ToolResultWithMeta;
-    if (resultWithMeta?.status === 'success' && resultWithMeta.value) {
-      resourceUri = resultWithMeta.value._meta?.ui?.resourceUri;
-    }
-  }
-
-  // Tool names are formatted as "{extension_name}__{tool_name}".
-  // Extension names can contain underscores (special chars like parentheses are normalized to "_"),
-  // so we must use lastIndexOf to find the delimiter.
-  // e.g., "my_server(local)" -> "my_server_local_" -> "my_server_local___get_time"
-  const toolCallName =
-    requestWithMeta.toolCall.status === 'success' ? requestWithMeta.toolCall.value.name : '';
-  const delimiterIndex = toolCallName.lastIndexOf('__');
-  const extensionName = delimiterIndex === -1 ? '' : toolCallName.substring(0, delimiterIndex);
-  const toolName =
-    delimiterIndex === -1 ? toolCallName : toolCallName.substring(delimiterIndex + 2);
+  const resultWithMeta = toolResponse?.toolResult as ToolResultWithMeta | undefined;
+  const responseMeta =
+    resultWithMeta?.status === 'success' && resultWithMeta.value
+      ? resultWithMeta.value._meta
+      : undefined;
+  const appMetadata = resolveMcpAppMetadata(responseMeta);
 
   const toolArguments =
     requestWithMeta.toolCall.status === 'success'
@@ -187,14 +203,15 @@ function McpAppWrapper({
 
   const toolInput = { arguments: toolArguments || {} };
 
-  const resultWithMeta = toolResponse?.toolResult as ToolResultWithMeta | undefined;
   const toolResult =
     resultWithMeta?.status === 'success' && resultWithMeta.value
       ? (resultWithMeta.value as unknown as CallToolResult)
       : undefined;
 
-  if (!resourceUri) return null;
+  if (!appMetadata) return null;
   if (requestWithMeta.toolCall.status !== 'success') return null;
+
+  const { resourceUri, extensionName, toolName } = appMetadata;
 
   return (
     <div className="mt-3">
@@ -235,11 +252,8 @@ export default function ToolCallWithResponse({
     return null;
   }
 
-  const requestWithMeta = toolRequest as ToolRequestWithMeta;
   const resultWithMeta = toolResponse?.toolResult as ToolResultWithMeta;
-  const hasMcpAppResourceURI = Boolean(
-    requestWithMeta._meta?.ui?.resourceUri || resultWithMeta?.value?._meta?.ui?.resourceUri
-  );
+  const hasMcpAppResourceURI = Boolean(resultWithMeta?.value?._meta?.ui?.resourceUri);
 
   const shouldShowMcpContent = !isPendingApproval;
 
@@ -273,6 +287,7 @@ export default function ToolCallWithResponse({
             <div className="px-4 pb-2">
               <ToolApprovalButtons
                 data={{
+                  generation: confirmationContent.generation,
                   id: confirmationContent.id,
                   toolName: confirmationContent.toolName,
                   prompt: confirmationContent.prompt ?? undefined,
@@ -300,18 +315,16 @@ export default function ToolCallWithResponse({
 
 interface ToolCallExpandableProps {
   label: string | React.ReactNode;
-  isStartExpanded?: boolean;
+  isStartExpanded: boolean;
   isForceExpand?: boolean;
   children: React.ReactNode;
-  className?: string;
 }
 
 function ToolCallExpandable({
   label,
-  isStartExpanded = false,
+  isStartExpanded,
   isForceExpand,
   children,
-  className = '',
 }: ToolCallExpandableProps) {
   const [isExpandedState, setIsExpanded] = React.useState<boolean | null>(null);
   const isExpanded = isExpandedState === null ? isStartExpanded : isExpandedState;
@@ -321,7 +334,7 @@ function ToolCallExpandable({
   }, [isForceExpand]);
 
   return (
-    <div className={className}>
+    <div>
       <Button
         onClick={toggleExpand}
         className="group w-full flex justify-between items-center pr-2 transition-colors rounded-none"
@@ -397,9 +410,13 @@ const formatSubagentToolCall = (data: SubagentToolRequestData): string => {
   const extensionName = parts.slice(1).reverse().join('__') || '';
   const toolGraph = toolCall.arguments?.tool_graph;
 
-  if (toolName === 'execute_typescript' && toolGraph && toolGraph.length > 0) {
+  if (
+    ['execute_javascript', 'execute_typescript'].includes(toolName) &&
+    toolGraph &&
+    toolGraph.length > 0
+  ) {
     const plural = toolGraph.length === 1 ? '' : 's';
-    const header = `[subagent:${shortId}] ${toolGraph.length} tool call${plural} | execute_typescript`;
+    const header = `[subagent:${shortId}] ${toolGraph.length} tool call${plural} | ${toolName}`;
     const lines = toolGraph.map((node, idx) => {
       const deps =
         node.depends_on && node.depends_on.length > 0
@@ -449,6 +466,20 @@ const notificationToProgress = (notification: NotificationEvent): Progress => {
   const message = notification.message as { method: string; params: unknown };
   return message.params as Progress;
 };
+
+const liveOutputToString = (notifications: NotificationEvent[] | undefined): string =>
+  notifications
+    ?.filter((notification) => {
+      const message = notification.message as { method?: string };
+      return message.method === 'goose/live_output';
+    })
+    .flatMap((notification) => {
+      const message = notification.message as { params?: LiveOutputNotificationParams };
+      return message.params?.chunks.map((chunk) => chunk.output) ?? [];
+    })
+    .join('') ?? '';
+
+const MAX_TITLE_VALUE_LENGTH = 80;
 
 // Helper function to extract toolcall name
 const getToolName = (toolCallName: string): string => {
@@ -510,12 +541,14 @@ function ToolCallView({
   // This is a workaround for cases where the backend doesn't send tool responses
   const isStreamingComplete = !isStreamingMessage;
   const shouldShowAsComplete = isStreamingComplete && !toolResponse;
+  const toolResult = toolResponse?.toolResult as Record<string, unknown> | undefined;
+  const toolResultValue = toolResult?.value as ToolResultValue | undefined;
 
   const loadingStatus: LoadingStatus = !toolResponse
     ? shouldShowAsComplete
       ? 'success'
       : 'loading'
-    : (toolResponse.toolResult as Record<string, unknown>).status === 'error'
+    : toolResult?.status === 'error' || toolResultValue?.isError
       ? 'error'
       : 'success';
 
@@ -529,10 +562,8 @@ function ToolCallView({
     }
   }, [toolResponse, startTime]);
 
-  const toolResults =
-    loadingStatus === 'success' && toolResponse?.toolResult
-      ? getToolResultContent(toolResponse.toolResult)
-      : [];
+  const toolResults = toolResult ? getToolResultContent(toolResult) : [];
+  const liveOutput = toolResponse ? '' : liveOutputToString(notifications);
 
   const logs = notifications
     ?.filter((notification) => {
@@ -560,198 +591,29 @@ function ToolCallView({
     (entries) => entries.sort((a, b) => b.progress - a.progress)[0]
   );
 
-  const isRenderingProgress =
-    loadingStatus === 'loading' && (progressEntries.length > 0 || (logs || []).length > 0);
-
-  // Function to create a descriptive representation of what the tool is doing
-  const getToolDescription = (): string | null => {
-    const args = (toolCall.arguments ?? {}) as Record<string, ToolCallArgumentValue>;
-    const toolName = getToolName(toolCall.name);
-
-    const getStringValue = (value: ToolCallArgumentValue): string => {
-      return typeof value === 'string' ? value : JSON.stringify(value);
-    };
-
-    // Generate descriptive text based on tool type
-    switch (toolName) {
-      case 'text_editor':
-        if (args.command === 'write' && args.path) {
-          return `writing ${getStringValue(args.path)}`;
-        }
-        if (args.command === 'view' && args.path) {
-          return `reading ${getStringValue(args.path)}`;
-        }
-        if (args.command === 'str_replace' && args.path) {
-          return `editing ${getStringValue(args.path)}`;
-        }
-        if (args.command && args.path) {
-          return `${getStringValue(args.command)} ${getStringValue(args.path)}`;
-        }
-        break;
-
-      case 'shell':
-        if (args.command) {
-          return `running ${getStringValue(args.command)}`;
-        }
-        break;
-
-      case 'search':
-        if (args.name) {
-          return `searching for "${getStringValue(args.name)}"`;
-        }
-        if (args.mimeType) {
-          return `searching for ${getStringValue(args.mimeType)} files`;
-        }
-        break;
-
-      case 'read': {
-        if (args.uri) {
-          const uri = getStringValue(args.uri);
-          const fileId = uri.replace('gdrive:///', '');
-          return `reading file ${fileId}`;
-        }
-        if (args.url) {
-          return `reading ${getStringValue(args.url)}`;
-        }
-        break;
-      }
-
-      case 'create_file':
-        if (args.name) {
-          return `creating ${getStringValue(args.name)}`;
-        }
-        break;
-
-      case 'update_file':
-        if (args.fileId) {
-          return `updating file ${getStringValue(args.fileId)}`;
-        }
-        break;
-
-      case 'sheets_tool': {
-        if (args.operation && args.spreadsheetId) {
-          const operation = getStringValue(args.operation);
-          const sheetId = getStringValue(args.spreadsheetId);
-          return `${operation} in sheet ${sheetId}`;
-        }
-        break;
-      }
-
-      case 'docs_tool': {
-        if (args.operation && args.documentId) {
-          const operation = getStringValue(args.operation);
-          const docId = getStringValue(args.documentId);
-          return `${operation} in document ${docId}`;
-        }
-        break;
-      }
-
-      case 'web_scrape':
-        if (args.url) {
-          return `scraping ${getStringValue(args.url)}`;
-        }
-        break;
-
-      case 'remember_memory':
-        if (args.category && args.data) {
-          return `storing ${getStringValue(args.category)}: ${getStringValue(args.data)}`;
-        }
-        break;
-
-      case 'retrieve_memories':
-        if (args.category) {
-          return `retrieving ${getStringValue(args.category)} memories`;
-        }
-        break;
-
-      case 'screen_capture':
-        if (args.window_title) {
-          return `capturing window "${getStringValue(args.window_title)}"`;
-        }
-        return `capturing screen`;
-
-      case 'automation_script':
-        if (args.language) {
-          return `running ${getStringValue(args.language)} script`;
-        }
-        break;
-
-      case 'delegate': {
-        if (args.instructions) {
-          const instr = getStringValue(args.instructions);
-          const truncated = instr.length > 80 ? instr.substring(0, 80) + '…' : instr;
-          return `delegating: ${truncated}`;
-        }
-        if (args.source) {
-          return `delegating to ${getStringValue(args.source)}`;
-        }
-        return 'delegating task';
-      }
-
-      case 'load': {
-        if (args.source) {
-          return `loading ${getStringValue(args.source)}`;
-        }
-        return 'loading source';
-      }
-
-      case 'final_output':
-        return 'final output';
-
-      case 'computer_control':
-        return `poking around...`;
-
-      case 'execute_typescript': {
-        const toolGraph = args.tool_graph as unknown as ToolGraphNode[] | undefined;
-        if (toolGraph && Array.isArray(toolGraph) && toolGraph.length > 0) {
-          if (toolGraph.length === 1) {
-            return `${toolGraph[0].description}`;
-          }
-          if (toolGraph.length === 2) {
-            return `${toolGraph[0].tool}, ${toolGraph[1].tool}`;
-          }
-          return `${toolGraph.length} tools used`;
-        }
-        return 'executing code';
-      }
-
-      default: {
-        // Generic fallback for unknown tools: ToolName + CompactArguments
-        // This ensures any MCP tool works without explicit handling
-        const toolDisplayName = snakeToTitleCase(toolName);
-        const entries = Object.entries(args);
-
-        if (entries.length === 0) {
-          return `${toolDisplayName}`;
-        }
-
-        // For a single parameter, show key and truncated value
-        if (entries.length === 1) {
-          const [key, value] = entries[0];
-          const stringValue = getStringValue(value);
-          return `${toolDisplayName} ${key}: ${stringValue}`;
-        }
-
-        // For multiple parameters, show tool name and keys
-        const keys = entries.map(([key]) => key).join(', ');
-        return `${toolDisplayName} ${keys}`;
-      }
-    }
-
-    return null;
-  };
+  const isRenderingActivity =
+    loadingStatus === 'loading' &&
+    (progressEntries.length > 0 || (logs || []).length > 0 || liveOutput.length > 0);
 
   // Get extension tooltip for the current tool
   const extensionTooltip = getExtensionTooltip(toolCall.name);
 
-  // Extract tool label content to avoid duplication
-  const getToolLabelContent = () => {
-    const description = getToolDescription();
-    if (description) {
-      return description;
+  const getToolLabelContent = (): string => {
+    const args = (toolCall.arguments ?? {}) as Record<string, ToolCallArgumentValue>;
+    const toolDisplayName = snakeToTitleCase(getToolName(toolCall.name));
+    const firstEntry = Object.entries(args)[0];
+
+    if (!firstEntry) {
+      return toolDisplayName;
     }
-    // Fallback tool name formatting
-    return snakeToTitleCase(getToolName(toolCall.name));
+
+    const [key, value] = firstEntry;
+    const stringValue = typeof value === 'string' ? value : JSON.stringify(value);
+    const shortValue =
+      stringValue.length > MAX_TITLE_VALUE_LENGTH
+        ? `${stringValue.substring(0, MAX_TITLE_VALUE_LENGTH)}…`
+        : stringValue;
+    return `${toolDisplayName} ${key}: ${shortValue}`;
   };
   // Map LoadingStatus to ToolCallStatus
   const getToolCallStatus = (loadingStatus: LoadingStatus): ToolCallStatus => {
@@ -782,7 +644,7 @@ function ToolCallView({
   );
   return (
     <ToolCallExpandable
-      isStartExpanded={isRenderingProgress || isExpandToolDetails}
+      isStartExpanded={isRenderingActivity || isExpandToolDetails}
       isForceExpand={false}
       label={
         extensionTooltip ? (
@@ -799,7 +661,12 @@ function ToolCallView({
         const toolGraph = toolCall.arguments?.tool_graph as unknown as ToolGraphNode[] | undefined;
 
         if (
-          toolCall.name === 'code_execution__execute_typescript' &&
+          [
+            'execute_javascript',
+            'code_execution__execute_javascript',
+            'execute_typescript',
+            'code_execution__execute_typescript',
+          ].includes(toolCall.name) &&
           (typeof code === 'string' || Array.isArray(toolGraph))
         ) {
           return (
@@ -829,6 +696,12 @@ function ToolCallView({
               loadingStatus === 'loading' || responseStyle === 'detailed' || responseStyle === null
             }
           />
+        </div>
+      )}
+
+      {liveOutput && (
+        <div className="border-t border-border-primary">
+          <LiveOutputView output={liveOutput} />
         </div>
       )}
 
@@ -938,7 +811,7 @@ function CodeModeView({ toolGraph, code }: CodeModeViewProps) {
             isStartExpanded={false}
           >
             <MarkdownContent
-              content={'```typescript\n' + code + '\n```'}
+              content={'```javascript\n' + code + '\n```'}
               className="whitespace-pre-wrap max-w-full overflow-x-auto"
             />
           </ToolCallExpandable>
@@ -955,6 +828,30 @@ interface ToolResultViewProps {
   };
   result: ContentBlock;
   isStartExpanded: boolean;
+}
+
+function LiveOutputView({ output }: { output: string }) {
+  const intl = useIntl();
+  const outputRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (outputRef.current) {
+      outputRef.current.scrollTop = outputRef.current.scrollHeight;
+    }
+  }, [output]);
+
+  return (
+    <ToolCallExpandable
+      label={<span className="pl-4 py-1 font-sans text-sm">{intl.formatMessage(i18n.output)}</span>}
+      isStartExpanded={true}
+    >
+      <div ref={outputRef} className="max-h-[20rem] overflow-y-auto px-4 py-3">
+        <pre className="font-mono text-xs text-textSubtle whitespace-pre-wrap break-words">
+          {output}
+        </pre>
+      </div>
+    </ToolCallExpandable>
+  );
 }
 
 function ToolResultView({ result, isStartExpanded }: ToolResultViewProps) {
@@ -1036,7 +933,7 @@ function ToolLogsView({
 }: {
   logs: string[];
   working: boolean;
-  isStartExpanded?: boolean;
+  isStartExpanded: boolean;
 }) {
   const intl = useIntl();
   const boxRef = useRef<HTMLDivElement>(null);

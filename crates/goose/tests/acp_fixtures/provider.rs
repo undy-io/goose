@@ -151,10 +151,9 @@ impl Connection for AcpProviderConnection {
             false => (config.data_root.clone(), None),
         };
 
+        let goose_mode = config.goose_mode;
         let (transport, _handle, permission_manager) =
             spawn_acp_server_in_process(openai.uri(), data_root.as_path(), &config).await;
-
-        let goose_mode = config.goose_mode;
         let mcp_servers = config.mcp_servers;
 
         let cwd_path = config
@@ -188,7 +187,7 @@ impl Connection for AcpProviderConnection {
             })),
         };
 
-        let transport: DynConnectTo<Client> = DynConnectTo::new(transport);
+        let transport: DynConnectTo<Client> = DynConnectTo::new(transport.into_byte_streams());
         let provider = AcpProvider::connect_with_transport(
             "acp-test".to_string(),
             goose_mode,
@@ -291,8 +290,7 @@ impl Connection for AcpProviderConnection {
     }
 
     fn reset_permissions(&self) {
-        // "" matches all extensions, clearing all stored permission decisions
-        self.permission_manager.remove_extension("");
+        self.permission_manager.clear_permissions();
     }
 }
 

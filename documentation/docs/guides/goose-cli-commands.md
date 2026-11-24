@@ -215,7 +215,7 @@ Start or resume interactive chat sessions.
 - **`--max-turns <NUMBER>`**: Set the maximum number of turns allowed without user input (default: 1000)
 
 **Extension Options:**
-- **`--with-extension <command>`**: Add stdio extensions
+- **`--with-extension <command>`**: Add stdio extensions. Format: `[name:]ENV1=val1 command args...`. Without the optional `name:`, the extension is named after the command — which is the launcher, not the server, for anything started through one (`npx`, `python -m ...`, `uvx`). That name prefixes every tool the server exposes (`npx__search`), and extensions started by the same launcher would otherwise collide, so goose names colliding ones after their full command line instead. Give an explicit name to control it: `--with-extension "memory:npx -y @modelcontextprotocol/server-memory"` exposes `memory__search`.
 - **`--with-streamable-http-extension <url>`**: Add remote extensions over Streamable HTTP
 - **`--with-builtin <id>`**: Enable built-in extensions (e.g., 'developer', 'computercontroller')
 
@@ -244,6 +244,9 @@ goose session --resume --session-id 20251108_2 --fork --edit --history
 
 # Start with extensions
 goose session --with-extension "npx -y @modelcontextprotocol/server-memory"
+
+# Name an extension explicitly (tools become memory__*, not npx__*)
+goose session --with-extension "memory:npx -y @modelcontextprotocol/server-memory"
 goose session --with-builtin developer
 goose session --with-streamable-http-extension "http://localhost:8080/mcp"
 
@@ -318,6 +321,24 @@ goose session remove -r ".*migration.*"
 :::caution
 Session removal is permanent and cannot be undone. goose will show which sessions will be removed and ask for confirmation before deleting.
 :::
+
+---
+
+#### session rename [options]
+Rename a saved session. If no session ID is provided, goose will prompt you to select a session interactively.
+
+**Options:**
+- **`--session-id <session_id>`**: Rename a specific session by its session ID (e.g., `20251108_3`)
+- **`-n, --new-name <name>`**: The new name for the session (required)
+
+**Usage:**
+```bash
+# Rename a specific session by ID
+goose session rename --session-id 20251108_3 --new-name my-project
+
+# Interactive selection (prompts you to choose a session)
+goose session rename --new-name my-project
+```
 
 ---
 
@@ -462,51 +483,6 @@ goose run --provider anthropic --model claude-4-sonnet -t "initial prompt"
 
 # Run with limited turns before prompting user
 goose run --recipe recipe.yaml --max-turns 10
-```
-
----
-
-#### review [options] [range]
-Review the current git diff using goose. By default, `goose review` reviews the working tree against `HEAD`; pass a range such as `main...HEAD` to review a specific diff.
-
-`goose review` can discover review checks from `.agents/checks/*.md` and scoped review instructions from `.agents/REVIEW.md`.
-
-**Options:**
-- **`--prompt <FILE>`**: Use a custom base review prompt
-- **`--model <MODEL>`**: Set the default model for the main review agent and checks that do not declare their own model
-- **`--provider <PROVIDER>`**: Set the provider for the main review agent
-- **`--override-model <MODEL>`**: Force every discovered check to use this model
-- **`--turn-limit <N>`**: Set the default turn limit for orchestrated review subprocesses and checks
-- **`--dry-run`**: Print the assembled review prompt and discovered checks without running the review
-- **`-q, --quiet`**: Suppress non-result output from the underlying agent
-- **`--no-orchestrate`**: Disable the default Rust-driven parallel orchestrator and use the single-prompt path
-- **`-i, --instructions <TEXT>`**: Add free-form review instructions
-- **`-f, --files <FILE>...`**: Restrict the review to specific files
-- **`-c, --check-filter <NAME>...`**: Run only checks with matching names
-- **`-s, --check-scope <DIR>`**: Search a specific directory for `.agents/checks/*.md`
-- **`--checks-only`**: Skip the main correctness pass and run only check subagents
-- **`--summary-only`**: Print only the diff summary
-- **`--severity <LEVEL>`**: Minimum severity to display. Defaults to `medium`; use `low` to show every finding
-
-**Usage:**
-```bash
-# Review the working tree against HEAD
-goose review
-
-# Review a branch range
-goose review main...HEAD
-
-# Add review intent
-goose review --instructions "This is a refactor; flag behavior changes"
-
-# Review only selected files
-goose review --files crates/goose/src/agents/agent.rs documentation/docs/guides/goose-cli-commands.md
-
-# Preview the assembled prompt and discovered checks
-goose review --dry-run
-
-# Run only named checks
-goose review --check-filter security performance --checks-only
 ```
 
 ---
@@ -683,18 +659,34 @@ Run goose as an Agent Client Protocol (ACP) agent server over stdio. This enable
 
 ACP is an emerging protocol specification that standardizes communication between AI agents and client applications, making it easier for clients to integrate with various AI agents.
 
+**Options:**
+- **`--enable-scheduler`**: Enable scheduled recipe execution. Disabled by default.
+
 **Usage:**
 ```bash
 goose acp
 ```
 
-**Options:**
-- **`--with-builtin <NAME>`**: Enable built-in extensions by name. Accepts a comma-separated list.
-- **`--no-platform-tools`**: Disable goose-owned platform tools such as schedule management. Client-supplied MCP tools remain available.
-- **`--delegate-profile <NAME=PATH>`**: Restrict subagent delegation to an exact named recipe. May be supplied multiple times. When present, the model can select a configured profile and provide task/context input, but cannot override its provider, model, temperature, turn limit, extensions, or working directory.
+The Hydra fork also accepts `--no-platform-tools` to disable implicit extension
+selection while retaining explicitly requested builtins and client-supplied MCP
+servers. The same selection policy applies to new and explicitly loaded sessions.
+Repeated `--delegate-profile NAME=PATH` binds deployment-owned roles on `acp`
+and `serve`. Delegates use native foreground parallel execution: pending siblings
+run concurrently while the parent waits, with no nested delegation. See the
+fork's `CUSTOM_DISTROS.md` for the profile contract.
 
 :::info
-This command is automatically invoked by ACP-compatible clients and is not typically run directly by users. The client manages the lifecycle of the `goose acp` process. See [Using goose in ACP Clients](/docs/guides/acp-clients) for details.
+This command is automatically invoked by ACP-compatible clients and is not typically run directly by users. The client manages the lifecycle of the `goose acp` process. See [Set up goose in Zed](/docs/guides/zed) for an editor setup example, or [Build an app with goose](/docs/gdk/acp) to create your own client.
+:::
+
+:::warning Unattended environments
+goose uses the system keyring by default. On macOS, reading a credential may display a Keychain authorization prompt. If your ACP client runs goose without a user available to respond, keyring access can block indefinitely.
+
+Disable keyring access for that process and provide provider credentials through environment variables:
+
+```bash
+GOOSE_DISABLE_KEYRING=1 OPENAI_API_KEY='...' goose acp
+```
 :::
 
 ---
@@ -706,9 +698,9 @@ Start goose as an Agent Client Protocol (ACP) server over HTTP and WebSocket.
 - **`--host <HOST>`**: Host to bind to. Defaults to `127.0.0.1`
 - **`--port <PORT>`**: Port to listen on. Defaults to `3284`
 - **`--with-builtin <NAME>`**: Enable built-in extensions by name. Can be passed multiple times or as a comma-separated list. Defaults to `developer` when omitted.
-- **`--no-platform-tools`**: Disable goose-owned platform tools such as schedule management. Client-supplied MCP tools remain available.
-- **`--delegate-profile <NAME=PATH>`**: Restrict subagent delegation to an exact named recipe. May be supplied multiple times.
+- **`--no-platform-tools`**: Use only explicitly selected extensions and client-supplied MCP servers.
 - **`--dangerously-unauthenticated`**: Run without ACP authentication. Use only for local trusted clients.
+- **`--enable-scheduler`**: Enable scheduled recipe execution. Disabled by default.
 
 **Usage:**
 ```bash
@@ -723,56 +715,11 @@ goose serve --host 0.0.0.0 --port 3284
 
 # Start with specific built-in extensions
 goose serve --with-builtin developer,memory
-
-# Offer two deployment-selected subagent profiles
-goose serve \
-  --delegate-profile survey=/etc/goose/profiles/survey.json \
-  --delegate-profile review=/etc/goose/profiles/review.json
 ```
-
-Delegation profiles must define nonempty role instructions and exact
-`settings.goose_provider`, `settings.goose_model`, and `settings.max_turns`
-values. An optional `settings.temperature` must be finite and non-negative.
-Profile-only mode resolves the bound files at startup, does not fall back to
-project recipes or the parent model, and leaves the normal flexible delegation
-behavior unchanged when no profiles are supplied. Subagents inherit the parent
-session's configured extensions. Configuring a profile automatically enables
-the profile-aware Summon extension alongside client-supplied MCP extensions;
-the `summon` extension name is reserved for that implementation while profile
-mode is active. Startup materializes the exact model
-configuration and initializes its provider without treating model-picker
-inventories as exhaustive; a remote endpoint may still reject an opaque model
-name on first use.
 
 :::warning
 `goose serve` requires `GOOSE_SERVER__SECRET_KEY` unless you pass `--dangerously-unauthenticated`. Only use `--dangerously-unauthenticated` with local trusted clients.
 :::
-
----
-
-### Project Management
-
-#### project
-Start working on your last project or create a new one.
-
-**Alias**: `p`
-
-**Usage:**
-```bash
-goose project
-```
-
----
-
-#### projects
-Choose one of your projects to start working on.
-
-**Alias**: `ps`
-
-**Usage:**
-```bash
-goose projects
-```
 
 ---
 
@@ -835,30 +782,27 @@ Once you're in an interactive session (via `goose session` or `goose run --inter
 - **`/?` or `/help`** - Display the help menu
 - **`/builtin <names>`** - Add builtin extensions by name (comma-separated)
 - **`/clear`** - Clear the current chat history
-- **`/endplan`** - Exit plan mode and return to 'normal' goose mode
 - **`/exit` or `/quit`** - Exit the session
 - **`/extension <command>`** - Add a stdio extension (format: ENV1=val1 command args...)
 - **`/mode <name>`** - Set the goose mode to use ('auto', 'approve', 'chat', 'smart_approve')
-- **`/plan <message_text>`** - Enter 'plan' mode with optional message. Create a plan based on the current messages and ask user if they want to act on it
+- **`/model [name]`** - Show the current model, or switch models for this session while keeping the same provider
+- **`/model --provider <name> [model]`** - Switch to a different provider, optionally specifying a model
 - **`/prompt <n> [--info] [key=value...]`** - Get prompt info or execute a prompt
 - **`/prompts [--extension <name>]`** - List all available prompts, optionally filtered by extension
-- **`/recipe [filepath]`** - Generate a recipe from the current conversation and save it to the specified filepath (must end with .yaml). If no filepath is provided, it will be saved to ./recipe.yaml
 - **`/compact`** - Compact and summarize the current conversation to reduce context length while preserving key information
 - **`/r`** - Toggle full tool output display (show complete tool parameters without truncation)
 - **`/skills [<name>...]`** - List available skills, or load one or more skills by name
+- **`/status`** - Show the current session ID, model, provider, mode, and token usage. Use the ID to resume the same session in another client, or with `goose session --resume --session-id <session_id>` in the CLI.
 - **`/t`** - Toggle between `light`, `dark`, and `ansi` themes. [More info](#themes).
 - **`/t <name>`** - Set theme directly (light, dark, ansi)
 
 **Examples:**
 ```bash
-# Create a plan for triaging test failures
-/plan let's create a plan for triaging test failures
-
 # List all prompts from the developer extension
 /prompts --extension developer
 
-# Switch to chat mode
-/mode chat
+# Switch to approve mode
+/mode approve
 
 # Add a builtin extension during the session
 /builtin developer

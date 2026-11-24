@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import type { GooseSessionNotification_unstable } from '@aaif/goose-sdk';
-import type { RequestPermissionRequest, SessionNotification } from '@agentclientprotocol/sdk';
+import type { GooseSessionNotification_unstable } from '@aaif/goose-acp-client';
+import type { SessionNotification } from '@agentclientprotocol/sdk';
 import type { TokenState } from '../types/chat';
 import { ChatState } from '../types/chatState';
 import type { Message, NotificationEvent } from '../types/message';
@@ -13,6 +13,7 @@ import {
 import type { ElicitationStatus } from './adapter/elicitations';
 import { cloneMessage } from './adapter/shared';
 import type { AcpElicitationRequest } from './elicitationRequests';
+import type { AcpPermissionRequest } from './permissionRequestTypes';
 
 export interface AcpChatSessionSnapshot {
   session: Session | undefined;
@@ -39,6 +40,10 @@ interface StoreEntry extends AcpChatSessionSnapshot {
   pendingUserInputRequestIds: Set<string>;
   pendingLocalSteerMessageIds: Set<string>;
   preConfirmedSteerMessageIds: Set<string>;
+  // Cached result of the last notify(); reused while a session-load replay is
+  // in flight so per-notification reads don't deep-clone the growing message
+  // array (see applyAcpSessionNotification / getSnapshot).
+  lastSnapshot?: AcpChatSessionSnapshot;
 }
 
 const initialTokenState: TokenState = {
@@ -61,7 +66,12 @@ export interface AcpChatSessionActions {
   applyAcpGooseSessionNotification(
     notification: GooseSessionNotification_unstable
   ): AcpChatSessionSnapshot;
-  applyPermissionRequest(request: RequestPermissionRequest): AcpChatSessionSnapshot;
+  applyPermissionRequest(request: AcpPermissionRequest): AcpChatSessionSnapshot;
+  cancelPermissionRequest(
+    sessionId: string,
+    toolCallId: string,
+    generation: string
+  ): AcpChatSessionSnapshot | undefined;
   applyElicitationRequest(request: AcpElicitationRequest): AcpChatSessionSnapshot;
   setElicitationStatus(
     sessionId: string,
@@ -100,7 +110,7 @@ export interface AcpChatSessionActions {
     promptAttemptId: string
   ): AcpChatSessionSnapshot | undefined;
   waitForPromptCancellation(sessionId: string, promptAttemptId: string): Promise<void>;
-  finishPromptAttemptIfCurrent(sessionId: string, promptAttemptId: string, error?: string): boolean;
+  finishPromptAttemptIfCurrent(sessionId: string, promptAttemptId: string): boolean;
   clearActivePromptAttempt(sessionId: string): AcpChatSessionSnapshot | undefined;
   isCurrentPromptAttempt(sessionId: string, promptAttemptId: string): boolean;
 }
@@ -115,7 +125,16 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
 
   const getSnapshot: AcpChatSessionStore['getSnapshot'] = (sessionId) => {
     const entry = sessionsById.get(sessionId);
-    return entry ? snapshotFromEntry(entry) : undefined;
+    if (!entry) {
+      return undefined;
+    }
+    // While a session-load replay is streaming in, serve the snapshot cached
+    // by the last notify() instead of deep-cloning the growing message array
+    // on every read (getSnapshot is called per replay notification).
+    if (entry.chatState === ChatState.LoadingConversation && entry.lastSnapshot) {
+      return entry.lastSnapshot;
+    }
+    return snapshotFromEntry(entry);
   };
 
   const subscribe: AcpChatSessionStoreInternal['subscribe'] = (sessionId, listener) => {
@@ -175,6 +194,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
 
   const notify = (sessionId: string, entry: StoreEntry): AcpChatSessionSnapshot => {
     const snapshot = snapshotFromEntry(entry);
+    entry.lastSnapshot = snapshot;
     const listeners = listenersBySessionId.get(sessionId);
     if (listeners) {
       for (const listener of listeners) {
@@ -204,6 +224,10 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     entry.session = session;
     entry.sessionLoadError = undefined;
     entry.progressMessage = undefined;
+    // Materialize the replayed conversation in one pass (the per-notification
+    // fast path above skips message copies while loading).
+    entry.messages = entry.adapter.getMessages();
+    retainPendingLocalSteerMessageIds(entry);
     entry.chatState = entry.activePromptAttemptId ? ChatState.Streaming : ChatState.Idle;
     return notify(sessionId, entry);
   };
@@ -213,6 +237,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     sessionLoadError
   ) => {
     const entry = getOrCreateEntry(sessionId);
+    resetReplayState(entry);
     entry.sessionLoadError = sessionLoadError;
     entry.progressMessage = undefined;
     entry.chatState = ChatState.Idle;
@@ -385,8 +410,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
 
   const finishPromptAttemptIfCurrent: AcpChatSessionActions['finishPromptAttemptIfCurrent'] = (
     sessionId,
-    promptAttemptId,
-    error
+    promptAttemptId
   ) => {
     const entry = sessionsById.get(sessionId);
     if (!entry || entry.activePromptAttemptId !== promptAttemptId) {
@@ -401,7 +425,6 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     discardPendingLocalSteerMessages(entry);
     entry.progressMessage = undefined;
     entry.chatState = ChatState.Idle;
-    entry.sessionLoadError = error;
     notify(sessionId, entry);
     return true;
   };
@@ -435,6 +458,17 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
       entry.progressMessage = undefined;
     }
     const changes = entry.adapter.apply(notification);
+    // Session-load replay fast path: messages accumulate inside the adapter
+    // and are materialized once in finishSessionLoad. Copying them into the
+    // entry and re-notifying per replayed message is O(n^2) over the whole
+    // conversation and freezes the renderer on large sessions.
+    if (entry.chatState === ChatState.LoadingConversation && entry.lastSnapshot) {
+      applyChatStateChanges(
+        entry,
+        changes.filter((change) => change.type !== 'messages')
+      );
+      return entry.lastSnapshot;
+    }
     applyChatStateChanges(entry, changes);
     return notify(notification.sessionId, entry);
   };
@@ -443,19 +477,43 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     (notification) => {
       const entry = getOrCreateEntry(notification.sessionId);
       const changes = entry.adapter.applyGoose(notification);
+      // Same session-load replay fast path as applyAcpSessionNotification.
+      if (entry.chatState === ChatState.LoadingConversation && entry.lastSnapshot) {
+        applyChatStateChanges(
+          entry,
+          changes.filter((change) => change.type !== 'messages')
+        );
+        return entry.lastSnapshot;
+      }
       applyChatStateChanges(entry, changes);
       return notify(notification.sessionId, entry);
     };
 
   const applyPermissionRequest: AcpChatSessionActions['applyPermissionRequest'] = (request) => {
-    const entry = getOrCreateEntry(request.sessionId);
+    const entry = getOrCreateEntry(request.request.sessionId);
     const changes = entry.adapter.applyPermissionRequest(request);
     applyChatStateChanges(entry, changes);
     entry.pendingUserInputRequestIds.add(
-      acpPermissionUserInputRequestId(request.toolCall.toolCallId)
+      acpPermissionUserInputRequestId(request.request.toolCall.toolCallId)
     );
     entry.chatState = ChatState.WaitingForUserInput;
-    return notify(request.sessionId, entry);
+    return notify(request.request.sessionId, entry);
+  };
+
+  const cancelPermissionRequest: AcpChatSessionActions['cancelPermissionRequest'] = (
+    sessionId,
+    toolCallId,
+    generation
+  ) => {
+    const entry = sessionsById.get(sessionId);
+    if (!entry) {
+      return undefined;
+    }
+
+    const changes = entry.adapter.cancelPermissionRequest(toolCallId, generation);
+    applyChatStateChanges(entry, changes);
+    entry.pendingUserInputRequestIds.delete(acpPermissionUserInputRequestId(toolCallId));
+    return notify(sessionId, entry);
   };
 
   const applyElicitationRequest: AcpChatSessionActions['applyElicitationRequest'] = (request) => {
@@ -510,6 +568,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     applyAcpSessionNotification,
     applyAcpGooseSessionNotification,
     applyPermissionRequest,
+    cancelPermissionRequest,
     applyElicitationRequest,
     setElicitationStatus,
   };
@@ -566,6 +625,7 @@ function actionsFromStore(store: AcpChatSessionStoreInternal): AcpChatSessionAct
     applyAcpSessionNotification: store.applyAcpSessionNotification,
     applyAcpGooseSessionNotification: store.applyAcpGooseSessionNotification,
     applyPermissionRequest: store.applyPermissionRequest,
+    cancelPermissionRequest: store.cancelPermissionRequest,
     applyElicitationRequest: store.applyElicitationRequest,
     setElicitationStatus: store.setElicitationStatus,
     setSessionMetadata: store.setSessionMetadata,

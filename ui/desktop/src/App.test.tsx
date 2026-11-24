@@ -6,10 +6,16 @@
 import React from 'react';
 import { screen, render, waitFor } from '@testing-library/react';
 import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { AppInner, resolveSessionInitialMessage } from './App';
+import { AppInner, PairRouteWrapper, resolveSessionInitialMessage } from './App';
 import { IntlTestWrapper } from './i18n/test-utils';
 import { FeaturesProvider } from './contexts/FeaturesContext';
 import { reconnectAcpAfterSystemResume } from './acp/acpConnection';
+import { createSession } from './sessions';
+import { RecipeParameterScopesUnsupportedError } from './acp/errors';
+import { acpChatSessionActions, acpChatSessionStore } from './acp/chatSessionStore';
+import type { Session } from './types/session';
+
+const mockToastError = vi.hoisted(() => vi.fn());
 
 // Set up globals for jsdom
 Object.defineProperty(window, 'location', {
@@ -40,7 +46,8 @@ vi.mock('./acp/sessions', () => ({
   acpDeleteSession: vi.fn().mockResolvedValue(undefined),
 }));
 
-vi.mock('./sessions', () => ({
+vi.mock('./sessions', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./sessions')>()),
   fetchSessionDetails: vi
     .fn()
     .mockResolvedValue({ sessionId: 'test', messages: [], metadata: { description: '' } }),
@@ -122,6 +129,9 @@ vi.mock('./components/ui/ConfirmationModal', () => ({
 
 vi.mock('react-toastify', () => ({
   ToastContainer: () => null,
+  toast: {
+    error: mockToastError,
+  },
 }));
 
 vi.mock('./components/GoosehintsModal', () => ({
@@ -136,14 +146,15 @@ vi.mock('./components/AnnouncementModal', () => ({
 const mockNavigate = vi.fn();
 const mockSearchParams = new URLSearchParams();
 const mockSetSearchParams = vi.fn();
+const mockLocation = { state: null, pathname: '/', search: '' };
 
-// Mock react-router-dom to avoid HashRouter issues in tests
-vi.mock('react-router-dom', () => ({
+// Mock react-router to avoid HashRouter issues in tests
+vi.mock('react-router', () => ({
   HashRouter: ({ children }: { children: React.ReactNode }) => <>{children}</>,
   Routes: ({ children }: { children: React.ReactNode }) => <>{children}</>,
   Route: ({ element }: { element: React.ReactNode }) => element,
   useNavigate: () => mockNavigate,
-  useLocation: () => ({ state: null, pathname: '/' }),
+  useLocation: () => mockLocation,
   useSearchParams: () => [mockSearchParams, mockSetSearchParams],
   Outlet: () => null,
 }));
@@ -158,7 +169,7 @@ const mockElectron = {
   on: vi.fn(),
   off: vi.fn(),
   reactReady: vi.fn(),
-  getAllowedExtensions: vi.fn().mockResolvedValue([]),
+  getAllowedExtensions: vi.fn().mockResolvedValue(null),
   platform: 'darwin',
   createChatWindow: vi.fn(),
   getSetting: vi.fn().mockResolvedValue(null),
@@ -205,6 +216,8 @@ describe('App Component - Brand New State', () => {
     vi.clearAllMocks();
     mockNavigate.mockClear();
     mockSetSearchParams.mockClear();
+    mockLocation.pathname = '/';
+    mockLocation.search = '';
     mockAppConfig.get.mockImplementation((key: string): string | null => {
       if (key === 'GOOSE_WORKING_DIR') return '/test/dir';
       return null;
@@ -222,6 +235,8 @@ describe('App Component - Brand New State', () => {
 
   afterEach(() => {
     vi.clearAllMocks();
+    acpChatSessionActions.deleteSnapshot('website');
+    acpChatSessionActions.deleteSnapshot('payments');
   });
 
   it('should redirect to "/" when app is brand new (no provider configured)', async () => {
@@ -284,7 +299,28 @@ describe('App Component - Brand New State', () => {
     expect(mockNavigate).not.toHaveBeenCalled();
   });
 
+  it('shows the scoped-parameter incompatibility before returning home', async () => {
+    mockAppConfig.get.mockImplementation((key: string): string | null => {
+      if (key === 'GOOSE_WORKING_DIR') return '/test/dir';
+      if (key === 'recipeDeeplink') return 'goose://recipe?url=example';
+      return null;
+    });
+    vi.mocked(createSession).mockRejectedValueOnce(new RecipeParameterScopesUnsupportedError());
+
+    render(<PairRouteWrapper activeSessions={[]} setActiveSessions={vi.fn()} />, {
+      wrapper: AppInnerTestWrapper,
+    });
+
+    await waitFor(() => {
+      expect(mockToastError).toHaveBeenCalledWith(
+        'The connected Goose server does not support securely scoped deeplink recipe parameters. Update the server and try again.'
+      );
+    });
+    expect(mockNavigate).toHaveBeenCalledWith('/');
+  });
+
   it('should navigate home when the main process emits new-chat', async () => {
+    mockLocation.pathname = '/sessions';
     mockElectron.getConfig.mockReturnValue({
       GOOSE_DEFAULT_PROVIDER: 'openai',
       GOOSE_DEFAULT_MODEL: 'gpt-4',
@@ -304,7 +340,44 @@ describe('App Component - Brand New State', () => {
 
     newChatHandler?.({} as any);
 
-    expect(mockNavigate).toHaveBeenCalledWith('/');
+    expect(mockNavigate).toHaveBeenCalledWith('/', { state: { workingDir: undefined } });
+  });
+
+  it('inherits the active session folder without changing other sessions', async () => {
+    mockLocation.pathname = '/pair';
+    mockLocation.search = '?resumeSessionId=website';
+    acpChatSessionActions.setSessionMetadata('website', {
+      id: 'website',
+      working_dir: '/projects/website',
+    } as Session);
+    acpChatSessionActions.setSessionMetadata('payments', {
+      id: 'payments',
+      working_dir: '/projects/payments',
+    } as Session);
+
+    render(<AppInner />, { wrapper: AppInnerTestWrapper });
+
+    await waitFor(() => expect(mockElectron.reactReady).toHaveBeenCalled());
+
+    // Read the folder at shortcut time, including a change made since the render.
+    acpChatSessionActions.setSessionMetadata('website', {
+      id: 'website',
+      working_dir: '/projects/website/frontend',
+    } as Session);
+    const newChatHandler = mockElectron.on.mock.calls.find(
+      ([channel]) => channel === 'new-chat'
+    )?.[1];
+    newChatHandler?.({} as any);
+
+    expect(mockNavigate).toHaveBeenCalledWith('/', {
+      state: { workingDir: '/projects/website/frontend' },
+    });
+    expect(acpChatSessionStore.getSnapshot('website')?.session?.working_dir).toBe(
+      '/projects/website/frontend'
+    );
+    expect(acpChatSessionStore.getSnapshot('payments')?.session?.working_dir).toBe(
+      '/projects/payments'
+    );
   });
 
   it('should reconnect ACP when the main process emits system-resume', async () => {

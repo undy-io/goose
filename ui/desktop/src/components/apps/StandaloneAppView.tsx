@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useSearchParams } from 'react-router';
 import McpAppRenderer from '../McpApps/McpAppRenderer';
 import { listMcpApps } from '../../acp/mcp-apps';
 import { acpCloseSession, acpNewSession } from '../../acp/sessions';
@@ -73,7 +73,8 @@ export default function StandaloneAppView() {
       }
 
       try {
-        const { sessionId: sid } = await acpNewSession(workingDir, []);
+        // This view names no extension set, so the backend uses the configured one.
+        const { sessionId: sid } = await acpNewSession(workingDir, undefined);
         setSessionId(sid);
         setLoading(false);
       } catch (err) {

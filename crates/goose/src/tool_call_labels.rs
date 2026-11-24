@@ -1,12 +1,10 @@
-use crate::agents::Agent;
+use crate::agents::StateMachineServices;
 use crate::conversation::message::{
     Message, MessageContent, ToolChainSummary, ToolRequest, TOOL_META_CHAIN_SUMMARY_KEY,
     TOOL_META_TITLE_KEY,
 };
-use crate::model_config::get_fast_model;
 use crate::providers::base::Provider;
 use crate::session::SessionManager;
-use crate::session_context::with_session_id;
 use crate::utils::safe_truncate;
 use goose_providers::model::ModelConfig;
 use serde_json::json;
@@ -30,50 +28,43 @@ const LABEL_GENERATION_MAX_ATTEMPTS: usize = 2;
 const LABEL_GENERATION_RETRY_DELAY: Duration = Duration::from_millis(150);
 
 pub(crate) async fn generate_tool_title(
-    agent: &Agent,
+    services: &StateMachineServices,
     session_manager: &SessionManager,
     session_id: &str,
-    message_id: Option<&str>,
     tool_request: &ToolRequest,
 ) -> Option<String> {
-    let provider = agent.provider().await.ok()?;
+    let provider = services.provider(session_id).await.ok()?;
     if provider.manages_own_context() {
         return None;
     }
 
-    let model_config = agent.model_config_for_session(session_id).await.ok()?;
-    let fast_model_config = get_fast_model(provider.get_name(), &model_config)
-        .await
-        .ok()?;
+    let model_config = services.model_config_for_session(session_id).await.ok()?;
     let title = generate_tool_title_with_provider(
         provider.as_ref(),
-        &fast_model_config,
+        &model_config,
         session_id,
         tool_request,
     )
     .await?;
     let request_id = &tool_request.id;
 
-    if let Some(message_id) = message_id {
-        let patch = json!({
-            (TOOL_META_TITLE_KEY): &title,
-        });
-        if let Err(error) = session_manager
-            .update_tool_request_meta(session_id, message_id, request_id, patch)
-            .await
-        {
-            warn!("tool call title: persist failed for {request_id} in {message_id}: {error}",);
-        }
+    let patch = json!({
+        (TOOL_META_TITLE_KEY): &title,
+    });
+    if let Err(error) = session_manager
+        .update_tool_request_meta(session_id, request_id, patch)
+        .await
+    {
+        warn!("tool call title: persist failed for {request_id}: {error}");
     }
 
     Some(title)
 }
 
 pub(crate) async fn generate_tool_chain_summary(
-    agent: &Agent,
+    services: &StateMachineServices,
     session_manager: &SessionManager,
     session_id: &str,
-    message_id: &str,
     tool_requests: &[ToolRequest],
 ) -> Option<ToolChainSummary> {
     let steps = prepare_tool_chain_steps(tool_requests);
@@ -81,19 +72,16 @@ pub(crate) async fn generate_tool_chain_summary(
         return None;
     }
 
-    let provider = agent.provider().await.ok()?;
+    let provider = services.provider(session_id).await.ok()?;
     if provider.manages_own_context() {
         return None;
     }
 
-    let model_config = agent.model_config_for_session(session_id).await.ok()?;
-    let fast_model_config = get_fast_model(provider.get_name(), &model_config)
-        .await
-        .ok()?;
+    let model_config = services.model_config_for_session(session_id).await.ok()?;
     let chain_summary = ToolChainSummary {
         summary: generate_tool_chain_summary_with_provider(
             provider.as_ref(),
-            &fast_model_config,
+            &model_config,
             session_id,
             &steps,
         )
@@ -105,11 +93,11 @@ pub(crate) async fn generate_tool_chain_summary(
         (TOOL_META_CHAIN_SUMMARY_KEY): &chain_summary,
     });
     if let Err(error) = session_manager
-        .update_tool_request_meta(session_id, message_id, first_tool_call_id, patch)
+        .update_tool_request_meta(session_id, first_tool_call_id, patch)
         .await
     {
         warn!(
-            "tool chain summary: persist failed for chain anchored at {first_tool_call_id} in {message_id}: {error}",
+            "tool chain summary: persist failed for chain anchored at {first_tool_call_id}: {error}",
         );
     }
 
@@ -206,9 +194,13 @@ async fn complete_label(
     message: &Message,
 ) -> Option<String> {
     for attempt in 0..LABEL_GENERATION_MAX_ATTEMPTS {
-        if let Ok((response, _)) = with_session_id(
-            Some(session_id.to_string()),
-            provider.complete(model_config, system_prompt, from_ref(message), &[]),
+        if let Ok((response, _)) = crate::model_config::complete_one_shot(
+            provider,
+            model_config,
+            session_id,
+            system_prompt,
+            from_ref(message),
+            &[],
         )
         .await
         {
@@ -235,7 +227,7 @@ async fn complete_label(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agents::{AgentConfig, GoosePlatform};
+    use crate::agents::{GoosePlatform, StateMachineServicesConfig};
     use crate::config::{GooseMode, PermissionManager};
     use crate::providers::base::{MessageStream, ProviderUsage, Usage};
     use crate::session::{SessionManager, SessionType};
@@ -253,6 +245,7 @@ mod tests {
         outcomes: Mutex<VecDeque<Result<Message, ProviderError>>>,
         calls: AtomicUsize,
         messages: Mutex<Vec<Vec<Message>>>,
+        model_configs: Mutex<Vec<ModelConfig>>,
         manages_own_context: bool,
     }
 
@@ -262,6 +255,7 @@ mod tests {
                 outcomes: Mutex::new(outcomes.into()),
                 calls: AtomicUsize::new(0),
                 messages: Mutex::new(Vec::new()),
+                model_configs: Mutex::new(Vec::new()),
                 manages_own_context: false,
             }
         }
@@ -271,6 +265,7 @@ mod tests {
                 outcomes: Mutex::new(VecDeque::new()),
                 calls: AtomicUsize::new(0),
                 messages: Mutex::new(Vec::new()),
+                model_configs: Mutex::new(Vec::new()),
                 manages_own_context: true,
             }
         }
@@ -281,6 +276,10 @@ mod tests {
 
         fn first_user_message(&self) -> String {
             self.messages.lock().unwrap()[0][0].as_concat_text()
+        }
+
+        fn first_model_config(&self) -> ModelConfig {
+            self.model_configs.lock().unwrap()[0].clone()
         }
     }
 
@@ -302,13 +301,17 @@ mod tests {
 
         async fn complete(
             &self,
-            _model_config: &ModelConfig,
+            model_config: &ModelConfig,
             _system: &str,
             messages: &[Message],
             _tools: &[Tool],
         ) -> Result<(Message, ProviderUsage), ProviderError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.messages.lock().unwrap().push(messages.to_vec());
+            self.model_configs
+                .lock()
+                .unwrap()
+                .push(model_config.clone());
             let outcome = self
                 .outcomes
                 .lock()
@@ -415,6 +418,22 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn disables_thinking_for_title_generation() {
+            let provider = MockProvider::new(vec![Ok(Message::assistant().with_text("title"))]);
+            let request = tool_request(json!({}));
+            let model_config = ModelConfig::new("test-model")
+                .with_thinking_effort(goose_providers::thinking::ThinkingEffort::High);
+
+            generate_tool_title_with_provider(&provider, &model_config, "session-1", &request)
+                .await;
+
+            assert_eq!(
+                provider.first_model_config().thinking_effort(),
+                Some(goose_providers::thinking::ThinkingEffort::Off),
+            );
+        }
+
+        #[tokio::test]
         async fn retries_once_after_empty_response() {
             let provider = MockProvider::new(vec![
                 Ok(Message::assistant().with_text("  ")),
@@ -461,11 +480,10 @@ mod tests {
             let session_manager = Arc::new(SessionManager::new(temp_dir.path().join("sessions")));
             let permission_manager =
                 Arc::new(PermissionManager::new(temp_dir.path().join("permissions")));
-            let agent = Agent::with_config(AgentConfig::new(
+            let services = StateMachineServices::with_config(StateMachineServicesConfig::new(
                 session_manager.clone(),
                 permission_manager,
                 None,
-                GooseMode::Auto,
                 true,
                 GoosePlatform::GooseCli,
             ));
@@ -479,7 +497,7 @@ mod tests {
                 .await
                 .unwrap();
             let provider = Arc::new(MockProvider::managing_own_context());
-            agent
+            services
                 .update_provider(
                     provider.clone(),
                     ModelConfig::new("test-model"),
@@ -489,10 +507,9 @@ mod tests {
                 .unwrap();
 
             let title = generate_tool_title(
-                &agent,
+                &services,
                 session_manager.as_ref(),
                 &session.id,
-                None,
                 &tool_request(json!({})),
             )
             .await;
@@ -531,16 +548,15 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn persists_title_for_known_message_id() {
+        async fn persists_title_for_recent_tool_request() {
             let temp_dir = TempDir::new().unwrap();
             let session_manager = Arc::new(SessionManager::new(temp_dir.path().join("sessions")));
             let permission_manager =
                 Arc::new(PermissionManager::new(temp_dir.path().join("permissions")));
-            let agent = Agent::with_config(AgentConfig::new(
+            let services = StateMachineServices::with_config(StateMachineServicesConfig::new(
                 session_manager.clone(),
                 permission_manager,
                 None,
-                GooseMode::Auto,
                 true,
                 GoosePlatform::GooseCli,
             ));
@@ -556,7 +572,7 @@ mod tests {
             let provider = Arc::new(MockProvider::new(vec![Ok(
                 Message::assistant().with_text("checking project status")
             )]));
-            agent
+            services
                 .update_provider(provider, ModelConfig::new("test-model"), &session.id)
                 .await
                 .unwrap();
@@ -570,10 +586,9 @@ mod tests {
                 .unwrap();
 
             let title = generate_tool_title(
-                &agent,
+                &services,
                 session_manager.as_ref(),
                 &session.id,
-                message.id.as_deref(),
                 &tool_request,
             )
             .await;
@@ -697,11 +712,10 @@ mod tests {
             let session_manager = Arc::new(SessionManager::new(temp_dir.path().join("sessions")));
             let permission_manager =
                 Arc::new(PermissionManager::new(temp_dir.path().join("permissions")));
-            let agent = Agent::with_config(AgentConfig::new(
+            let services = StateMachineServices::with_config(StateMachineServicesConfig::new(
                 session_manager.clone(),
                 permission_manager,
                 None,
-                GooseMode::Auto,
                 true,
                 GoosePlatform::GooseCli,
             ));
@@ -715,7 +729,7 @@ mod tests {
                 .await
                 .unwrap();
             let provider = Arc::new(MockProvider::managing_own_context());
-            agent
+            services
                 .update_provider(
                     provider.clone(),
                     ModelConfig::new("test-model"),
@@ -725,10 +739,9 @@ mod tests {
                 .unwrap();
 
             let summary = generate_tool_chain_summary(
-                &agent,
+                &services,
                 session_manager.as_ref(),
                 &session.id,
-                "message-1",
                 &chain_tool_requests(),
             )
             .await;
@@ -743,11 +756,10 @@ mod tests {
             let session_manager = Arc::new(SessionManager::new(temp_dir.path().join("sessions")));
             let permission_manager =
                 Arc::new(PermissionManager::new(temp_dir.path().join("permissions")));
-            let agent = Agent::with_config(AgentConfig::new(
+            let services = StateMachineServices::with_config(StateMachineServicesConfig::new(
                 session_manager.clone(),
                 permission_manager,
                 None,
-                GooseMode::Auto,
                 true,
                 GoosePlatform::GooseCli,
             ));
@@ -761,7 +773,7 @@ mod tests {
                 .await
                 .unwrap();
             let provider = Arc::new(MockProvider::new(Vec::new()));
-            agent
+            services
                 .update_provider(
                     provider.clone(),
                     ModelConfig::new("test-model"),
@@ -771,10 +783,9 @@ mod tests {
                 .unwrap();
 
             let summary = generate_tool_chain_summary(
-                &agent,
+                &services,
                 session_manager.as_ref(),
                 &session.id,
-                "message-1",
                 &[tool_request(json!({}))],
             )
             .await;
@@ -789,11 +800,10 @@ mod tests {
             let session_manager = Arc::new(SessionManager::new(temp_dir.path().join("sessions")));
             let permission_manager =
                 Arc::new(PermissionManager::new(temp_dir.path().join("permissions")));
-            let agent = Agent::with_config(AgentConfig::new(
+            let services = StateMachineServices::with_config(StateMachineServicesConfig::new(
                 session_manager.clone(),
                 permission_manager,
                 None,
-                GooseMode::Auto,
                 true,
                 GoosePlatform::GooseCli,
             ));
@@ -809,7 +819,7 @@ mod tests {
             let provider = Arc::new(MockProvider::new(vec![Ok(
                 Message::assistant().with_text("inspected and tested project")
             )]));
-            agent
+            services
                 .update_provider(provider, ModelConfig::new("test-model"), &session.id)
                 .await
                 .unwrap();
@@ -830,10 +840,9 @@ mod tests {
                 .unwrap();
 
             let summary = generate_tool_chain_summary(
-                &agent,
+                &services,
                 session_manager.as_ref(),
                 &session.id,
-                message.id.as_deref().unwrap(),
                 &tool_requests,
             )
             .await;

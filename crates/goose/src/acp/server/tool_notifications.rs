@@ -6,6 +6,10 @@ use rmcp::model::LoggingMessageNotificationParam;
 use rmcp::model::{ProgressNotificationParam, ServerNotification};
 use serde::Serialize;
 
+use crate::agents::platform_extensions::developer::shell::{
+    parse_shell_output_notification, ShellOutputNotificationParams,
+};
+
 #[expect(deprecated)]
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -19,12 +23,21 @@ enum ToolNotification {
     PlatformEvent {
         params: serde_json::Value,
     },
+    LiveOutput {
+        params: ShellOutputNotificationParams,
+    },
 }
 
 pub(super) fn tool_notification_update(
     tool_call_id: impl Into<ToolCallId>,
     notification: ServerNotification,
 ) -> Option<ToolCallUpdate> {
+    #[expect(deprecated)]
+    let child_activity = matches!(&notification,
+        ServerNotification::LoggingMessageNotification(notification)
+            if notification.params.data.get("type").and_then(serde_json::Value::as_str)
+                == Some(crate::agents::SUBAGENT_TOOL_REQUEST_TYPE)
+    );
     let tool_notification = match notification {
         ServerNotification::LoggingMessageNotification(notification) => ToolNotification::Message {
             params: notification.params,
@@ -32,11 +45,15 @@ pub(super) fn tool_notification_update(
         ServerNotification::ProgressNotification(notification) => ToolNotification::Progress {
             params: notification.params,
         },
-        ServerNotification::CustomNotification(notification)
-            if notification.method == "platform_event" =>
-        {
-            ToolNotification::PlatformEvent {
-                params: notification.params.unwrap_or(serde_json::Value::Null),
+        ServerNotification::CustomNotification(notification) => {
+            if let Some(params) = parse_shell_output_notification(&notification) {
+                ToolNotification::LiveOutput { params }
+            } else if notification.method == "platform_event" {
+                ToolNotification::PlatformEvent {
+                    params: notification.params.unwrap_or(serde_json::Value::Null),
+                }
+            } else {
+                return None;
             }
         }
         _ => return None,
@@ -48,18 +65,18 @@ pub(super) fn tool_notification_update(
         serde_json::to_value(tool_notification).ok()?,
     );
 
-    Some(
-        ToolCallUpdate::new(
-            tool_call_id,
-            ToolCallUpdateFields::new().status(ToolCallStatus::InProgress),
-        )
-        .meta(meta),
-    )
+    let fields = if child_activity {
+        ToolCallUpdateFields::new()
+    } else {
+        ToolCallUpdateFields::new().status(ToolCallStatus::InProgress)
+    };
+    Some(ToolCallUpdate::new(tool_call_id, fields).meta(meta))
 }
 
 #[cfg(test)]
 mod tests {
     use super::tool_notification_update;
+    use crate::agents::platform_extensions::developer::shell::DEVELOPER_SHELL_OUTPUT_NOTIFICATION_METHOD;
     use agent_client_protocol::schema::v1::SessionUpdate;
     use rmcp::model::{
         CancelledNotificationParam, CustomNotification, Notification, NumberOrString,
@@ -72,7 +89,7 @@ mod tests {
 
     #[test]
     #[expect(deprecated)]
-    fn maps_logging_message_notification_to_tool_update_meta() {
+    fn child_activity_preserves_metadata_without_reopening_completed_parent_call() {
         let notification = ServerNotification::LoggingMessageNotification(Notification::new(
             LoggingMessageNotificationParam::new(
                 LoggingLevel::Info,
@@ -93,7 +110,7 @@ mod tests {
 
         assert_eq!(value["sessionUpdate"], "tool_call_update");
         assert_eq!(value["toolCallId"], "tool_1");
-        assert_eq!(value["status"], "in_progress");
+        assert!(value.get("status").is_none());
         assert_eq!(value["_meta"]["toolNotification"]["type"], "message");
         assert_eq!(
             value["_meta"]["toolNotification"]["params"]["level"],
@@ -106,6 +123,23 @@ mod tests {
         assert_eq!(
             value["_meta"]["toolNotification"]["params"]["data"]["tool_call"]["name"],
             "developer__shell"
+        );
+    }
+
+    #[test]
+    #[expect(deprecated)]
+    fn ordinary_logging_still_reports_tool_progress() {
+        let notification = ServerNotification::LoggingMessageNotification(Notification::new(
+            LoggingMessageNotificationParam::new(LoggingLevel::Info, json!({"message": "working"})),
+        ));
+        let value = serde_json::to_value(SessionUpdate::ToolCallUpdate(
+            tool_notification_update("ordinary-call", notification).unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(value["status"], "in_progress");
+        assert_eq!(
+            value["_meta"]["toolNotification"]["params"]["data"],
+            json!({"message": "working"})
         );
     }
 
@@ -185,6 +219,41 @@ mod tests {
         assert_eq!(
             value["_meta"]["toolNotification"]["params"]["app_name"],
             "platform-event-repro"
+        );
+    }
+
+    #[test]
+    fn maps_shell_output_custom_notification_to_live_output_meta() {
+        let notification = ServerNotification::CustomNotification(CustomNotification::new(
+            DEVELOPER_SHELL_OUTPUT_NOTIFICATION_METHOD,
+            Some(json!({
+                "sequence": 2,
+                "chunks": [{
+                    "stream": "stdout",
+                    "output": "ready\n"
+                }],
+                "truncated": false
+            })),
+        ));
+
+        let update = tool_notification_update("tool_1", notification).expect("expected update");
+        let value = serde_json::to_value(SessionUpdate::ToolCallUpdate(update))
+            .expect("update should serialize");
+
+        assert_eq!(value["sessionUpdate"], "tool_call_update");
+        assert_eq!(value["toolCallId"], "tool_1");
+        assert_eq!(value["status"], "in_progress");
+        assert_eq!(value["_meta"]["toolNotification"]["type"], "live_output");
+        assert_eq!(
+            value["_meta"]["toolNotification"]["params"],
+            json!({
+                "sequence": 2,
+                "chunks": [{
+                    "stream": "stdout",
+                    "output": "ready\n"
+                }],
+                "truncated": false
+            })
         );
     }
 

@@ -4,13 +4,12 @@ use goose::recipe::template_recipe::parse_recipe_content;
 use goose::recipe::RECIPE_FILE_EXTENSIONS;
 use serde::{Deserialize, Serialize};
 
+use goose::config::paths::Paths;
 use goose::recipe::read_recipe_file_content::RecipeFile;
 use goose::subprocess::{git_command, SubprocessExt};
-use std::env;
 use std::fs;
 
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::process::Stdio;
 use tar::Archive;
@@ -67,7 +66,7 @@ pub fn retrieve_recipe_from_github(
 }
 
 fn clean_cloned_dirs(recipe_repo_full_name: &str) -> anyhow::Result<()> {
-    let local_repo_path = get_local_repo_path(&env::temp_dir(), recipe_repo_full_name)?;
+    let local_repo_path = get_local_repo_path(&github_recipes_dir()?, recipe_repo_full_name)?;
     if local_repo_path.exists() {
         fs::remove_dir_all(&local_repo_path)?;
     }
@@ -129,7 +128,13 @@ pub fn ensure_gh_authenticated() -> Result<()> {
     }
 }
 
-fn temp_child_name(name: &str) -> String {
+fn temp_child_name(name: &str) -> Result<String> {
+    if !name.is_empty() && name.trim_end_matches([' ', '.']).is_empty() {
+        return Err(anyhow!(
+            "Recipe name does not map to a safe temporary directory"
+        ));
+    }
+
     let mut child = String::with_capacity(name.len());
     for ch in name.chars() {
         match ch {
@@ -142,10 +147,34 @@ fn temp_child_name(name: &str) -> String {
     }
 
     if child.is_empty() {
-        "_".to_string()
-    } else {
-        child
+        child.push('_');
     }
+
+    if child.trim_end_matches([' ', '.']) != child {
+        return Err(anyhow!(
+            "Recipe name does not map to a safe temporary directory"
+        ));
+    }
+
+    let mut components = Path::new(&child).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) => Ok(child),
+        _ => Err(anyhow!(
+            "Recipe name does not map to a safe temporary directory"
+        )),
+    }
+}
+
+fn temp_child_path(parent: &Path, name: &str) -> Result<PathBuf> {
+    Ok(parent.join(temp_child_name(name)?))
+}
+
+fn clean_temp_child_path(parent: &Path, name: &str) -> Result<PathBuf> {
+    let output_dir = temp_child_path(parent, name)?;
+    if output_dir.exists() {
+        fs::remove_dir_all(&output_dir)?;
+    }
+    Ok(output_dir)
 }
 
 fn get_local_repo_path(
@@ -155,17 +184,37 @@ fn get_local_repo_path(
     let (owner, repo_name) = recipe_repo_full_name
         .split_once('/')
         .ok_or_else(|| anyhow::anyhow!("Invalid repository name format"))?;
-    let local_repo_path = local_repo_parent_path
-        .to_path_buf()
-        .join(temp_child_name(&format!("{owner}/{repo_name}")));
+    let local_repo_path = temp_child_path(local_repo_parent_path, &format!("{owner}/{repo_name}"))?;
     Ok(local_repo_path)
 }
 
-fn ensure_repo_cloned(recipe_repo_full_name: &str) -> Result<PathBuf> {
-    let local_repo_parent_path = env::temp_dir();
-    if !local_repo_parent_path.exists() {
-        std::fs::create_dir_all(local_repo_parent_path.clone())?;
+// Clone and download paths are fixed, so in a shared temporary directory another user could
+// create them first. Keep them in goose's own state directory, readable only by the owner.
+fn github_recipes_dir() -> Result<PathBuf> {
+    let dir = Paths::in_state_dir("github_recipes");
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
     }
+    builder.create(&dir)?;
+    // The directory may already exist with a wider mode or belong to another user. Only the owner
+    // can set the mode, so this also refuses a directory that is not ours.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if fs::symlink_metadata(&dir)?.file_type().is_symlink() {
+            return Err(anyhow!("{} is a symlink", dir.display()));
+        }
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(dir)
+}
+
+fn ensure_repo_cloned(recipe_repo_full_name: &str) -> Result<PathBuf> {
+    let local_repo_parent_path = github_recipes_dir()?;
     let local_repo_path = get_local_repo_path(&local_repo_parent_path, recipe_repo_full_name)?;
 
     if local_repo_path.join(".git").exists() {
@@ -206,11 +255,7 @@ fn fetch_origin(local_repo_path: &Path) -> Result<()> {
 
 fn get_folder_from_github(local_repo_path: &Path, recipe_name: &str) -> Result<PathBuf> {
     let ref_and_path = format!("origin/main:{}", recipe_name);
-    let output_dir = env::temp_dir().join(temp_child_name(recipe_name));
-
-    if output_dir.exists() {
-        fs::remove_dir_all(&output_dir)?;
-    }
+    let output_dir = clean_temp_child_path(&github_recipes_dir()?, recipe_name)?;
     fs::create_dir_all(&output_dir)?;
 
     let archive_output = git_command()
@@ -392,13 +437,130 @@ mod tests {
         assert_eq!(second, parent.join("owner-two__shared"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn github_recipes_dir_is_owner_only_and_under_goose_state() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let _guard = env_lock::lock_env([("GOOSE_PATH_ROOT", Some(root.path().to_str().unwrap()))]);
+
+        let dir = github_recipes_dir().unwrap();
+
+        assert!(dir.starts_with(root.path().join("state")));
+        let mode = fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn github_recipes_dir_narrows_an_existing_directory_and_refuses_a_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let _guard = env_lock::lock_env([("GOOSE_PATH_ROOT", Some(root.path().to_str().unwrap()))]);
+        let dir = Paths::in_state_dir("github_recipes");
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+
+        github_recipes_dir().unwrap();
+        let mode = fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+
+        let elsewhere = tempfile::tempdir().unwrap();
+        fs::remove_dir(&dir).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), &dir).unwrap();
+        assert!(github_recipes_dir().is_err());
+    }
+
     #[test]
     fn temp_child_name_keeps_recipe_downloads_under_temp_dir() {
         let parent = Path::new("goose-recipes");
-        let child = temp_child_name("../outside");
+        let child = temp_child_name("../outside").unwrap();
         let output_dir = parent.join(&child);
 
         assert_eq!(child, "..__outside");
         assert!(output_dir.starts_with(parent));
+    }
+
+    #[test]
+    fn temp_child_path_rejects_reserved_components() {
+        let parent = Path::new("goose-recipes");
+
+        for name in [
+            ".",
+            "..",
+            "...",
+            "....",
+            ". ",
+            ".. ",
+            ". .",
+            ".. .",
+            "report.",
+            "report...",
+        ] {
+            assert!(temp_child_path(parent, name).is_err(), "accepted {name}");
+        }
+    }
+
+    #[test]
+    fn temp_child_path_preserves_safe_recipe_names() {
+        let parent = Path::new("goose-recipes");
+
+        for (name, child) in [
+            ("daily-report", "daily-report"),
+            ("team/weekly", "team__weekly"),
+            ("../outside", "..__outside"),
+            ("daily report ", "daily_report_"),
+            ("", "_"),
+        ] {
+            assert_eq!(temp_child_path(parent, name).unwrap(), parent.join(child));
+        }
+    }
+
+    #[test]
+    fn cleanup_rejects_reserved_components_before_removing_files() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("recipe-temp");
+        fs::create_dir(&parent).unwrap();
+        let parent_sentinel = root.path().join("parent-sentinel");
+        let child_sentinel = parent.join("child-sentinel");
+        fs::write(&parent_sentinel, "keep").unwrap();
+        fs::write(&child_sentinel, "keep").unwrap();
+
+        for name in [
+            ".",
+            "..",
+            "...",
+            "....",
+            ". ",
+            ".. ",
+            ". .",
+            ".. .",
+            "report.",
+            "report...",
+        ] {
+            assert!(clean_temp_child_path(&parent, name).is_err());
+            assert!(parent_sentinel.exists());
+            assert!(child_sentinel.exists());
+        }
+    }
+
+    #[test]
+    fn cleanup_removes_only_the_existing_recipe_child() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("recipe-temp");
+        let child = parent.join("daily-report");
+        fs::create_dir_all(&child).unwrap();
+        let parent_sentinel = parent.join("keep");
+        fs::write(&parent_sentinel, "keep").unwrap();
+        fs::write(child.join("old-recipe.yaml"), "old").unwrap();
+
+        assert_eq!(
+            clean_temp_child_path(&parent, "daily-report").unwrap(),
+            child
+        );
+        assert!(!child.exists());
+        assert!(parent_sentinel.exists());
     }
 }

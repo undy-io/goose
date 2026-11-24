@@ -1,14 +1,10 @@
-use crate::session::user_projected_message_to_markdown;
 use anyhow::{Context, Result};
 
 use cliclack::{confirm, multiselect, select};
 use etcetera::home_dir;
-#[cfg(feature = "nostr")]
-use goose::config::Config;
-#[cfg(feature = "nostr")]
-use goose::session::nostr_share;
 use goose::session::{
-    generate_diagnostics, DiagnosticsLevel, Session, SessionManager, SessionType,
+    export_session_to_html, export_session_to_markdown, generate_diagnostics, DiagnosticsLevel,
+    Session, SessionManager, SessionType,
 };
 use goose::utils::safe_truncate;
 use regex::Regex;
@@ -32,7 +28,12 @@ fn display_path_with_tilde(path: &Path) -> String {
 async fn remove_sessions(session_manager: &SessionManager, sessions: Vec<Session>) -> Result<()> {
     println!("The following sessions will be removed:");
     for session in &sessions {
-        println!("- {} {}", session.id, session.name);
+        println!(
+            "- {} {} ({})",
+            session.id,
+            session.name,
+            display_path_with_tilde(&session.working_dir)
+        );
     }
 
     let should_delete = confirm("Are you sure you want to delete these sessions?")
@@ -70,8 +71,13 @@ fn prompt_interactive_session_removal(sessions: &[Session]) -> Result<Vec<Sessio
                 &s.name
             };
             let truncated_desc = safe_truncate(desc, TRUNCATED_DESC_LENGTH);
-            let display_text =
-                format!("{} - {} ({})", session_activity_at(s), truncated_desc, s.id);
+            let display_text = format!(
+                "{} - {} ({}) - {}",
+                session_activity_at(s),
+                truncated_desc,
+                s.id,
+                display_path_with_tilde(&s.working_dir)
+            );
             (display_text, s.clone())
         })
         .collect();
@@ -143,6 +149,24 @@ pub async fn handle_session_remove(
     remove_sessions(&session_manager, matched_sessions).await
 }
 
+pub async fn handle_session_rename(session_id: String, new_name: String) -> Result<()> {
+    let new_name = new_name.trim();
+    if new_name.is_empty() {
+        anyhow::bail!("Session name cannot be empty");
+    }
+
+    let session_manager = SessionManager::instance();
+
+    session_manager
+        .update(&session_id)
+        .user_provided_name(new_name)
+        .apply()
+        .await?;
+
+    println!("Session `{}` renamed to '{}'.", session_id, new_name);
+    Ok(())
+}
+
 fn write_line_or_broken_pipe_ok<W: Write>(out: &mut W, line: &str) -> Result<bool> {
     match writeln!(out, "{line}") {
         Ok(()) => Ok(true),
@@ -155,6 +179,18 @@ fn session_activity_at(session: &Session) -> chrono::DateTime<chrono::Utc> {
     session.last_message_at.unwrap_or(session.updated_at)
 }
 
+fn session_list_limit_if_safe_to_push_down(
+    ascending: bool,
+    working_dir: Option<&Path>,
+    limit: Option<usize>,
+) -> Option<usize> {
+    if !ascending && working_dir.is_none() {
+        limit
+    } else {
+        None
+    }
+}
+
 pub async fn handle_session_list(
     format: String,
     ascending: bool,
@@ -162,7 +198,13 @@ pub async fn handle_session_list(
     limit: Option<usize>,
 ) -> Result<()> {
     let session_manager = SessionManager::instance();
-    let mut sessions = session_manager.list_sessions().await?;
+    let mut sessions = if let Some(limit) =
+        session_list_limit_if_safe_to_push_down(ascending, working_dir.as_deref(), limit)
+    {
+        session_manager.list_sessions_with_limit(limit).await?
+    } else {
+        session_manager.list_sessions().await?
+    };
 
     if let Some(ref pat) = working_dir {
         let pat_lower = pat.to_string_lossy().to_lowercase();
@@ -223,12 +265,35 @@ pub async fn handle_session_list(
     Ok(())
 }
 
+#[cfg(test)]
+mod session_list_tests {
+    use super::*;
+
+    #[test]
+    fn pushes_down_only_safe_session_list_limits() {
+        assert_eq!(
+            session_list_limit_if_safe_to_push_down(false, None, Some(50)),
+            Some(50)
+        );
+        assert_eq!(
+            session_list_limit_if_safe_to_push_down(true, None, Some(50)),
+            None
+        );
+        assert_eq!(
+            session_list_limit_if_safe_to_push_down(false, Some(Path::new("/tmp")), Some(50)),
+            None
+        );
+        assert_eq!(
+            session_list_limit_if_safe_to_push_down(false, None, None),
+            None
+        );
+    }
+}
+
 pub async fn handle_session_export(
     session_id: String,
     output_path: Option<PathBuf>,
     format: String,
-    nostr: bool,
-    #[cfg_attr(not(feature = "nostr"), allow(unused_variables))] relays: Vec<String>,
 ) -> Result<()> {
     let session_manager = SessionManager::instance();
     let session = match session_manager.get_session(&session_id, true).await {
@@ -248,39 +313,13 @@ pub async fn handle_session_export(
         "markdown" => {
             let conversation = session
                 .conversation
+                .clone()
                 .ok_or_else(|| anyhow::anyhow!("Session has no messages"))?;
             export_session_to_markdown(conversation.user_visible_messages(), &session.name)
         }
+        "html" => export_session_to_html(&session)?,
         _ => return Err(anyhow::anyhow!("Unsupported format: {}", format)),
     };
-
-    #[cfg(feature = "nostr")]
-    if nostr {
-        if format != "json" {
-            return Err(anyhow::anyhow!(
-                "Nostr session sharing only supports --format json"
-            ));
-        }
-        if output_path.is_some() {
-            return Err(anyhow::anyhow!(
-                "Nostr session sharing cannot be combined with --output"
-            ));
-        }
-
-        let relays = nostr_share::resolve_relays(relays, Config::global());
-        let share = nostr_share::publish_session_json(&output, relays).await?;
-        println!("Session published to Nostr relays:");
-        for relay in &share.relays {
-            println!("- {}", relay);
-        }
-        println!("\nShare link:");
-        println!("{}", share.deeplink);
-        return Ok(());
-    }
-    #[cfg(not(feature = "nostr"))]
-    if nostr {
-        return Err(anyhow::anyhow!("goose was not built with nostr support"));
-    }
 
     if let Some(output_path) = output_path {
         fs::write(&output_path, output).with_context(|| {
@@ -288,24 +327,15 @@ pub async fn handle_session_export(
         })?;
         println!("Session exported to {}", output_path.display());
     } else {
-        println!("{}", output);
+        write_line_or_broken_pipe_ok(&mut io::stdout().lock(), &output)?;
     }
 
     Ok(())
 }
 
-pub async fn handle_session_import(input: String, nostr: bool) -> Result<()> {
-    let json = if nostr || input.starts_with("goose://sessions/nostr") {
-        #[cfg(feature = "nostr")]
-        {
-            nostr_share::import_session_json_from_deeplink(&input).await?
-        }
-        #[cfg(not(feature = "nostr"))]
-        return Err(anyhow::anyhow!("goose was not built with nostr support"));
-    } else {
-        fs::read_to_string(&input)
-            .with_context(|| format!("Failed to read session import file: {input}"))?
-    };
+pub async fn handle_session_import(input: String) -> Result<()> {
+    let json = fs::read_to_string(&input)
+        .with_context(|| format!("Failed to read session import file: {input}"))?;
 
     let format = goose::session::import_formats::detect_format(&json);
     let label = match format {
@@ -325,6 +355,47 @@ pub async fn handle_session_import(input: String, nostr: bool) -> Result<()> {
     println!("{} - {}", session.id, session.name);
 
     Ok(())
+}
+
+#[cfg(unix)]
+fn open_diagnostics_output(path: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+}
+
+#[cfg(windows)]
+fn open_diagnostics_output(path: &Path) -> io::Result<fs::File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use winapi::um::winbase::FILE_FLAG_OPEN_REPARSE_POINT;
+    use winapi::um::winnt::FILE_ATTRIBUTE_REPARSE_POINT;
+
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "diagnostics output must be a regular file",
+        ));
+    }
+    file.set_len(0)?;
+    Ok(file)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_diagnostics_output(path: &Path) -> io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
 }
 
 pub async fn handle_diagnostics(session_id: &str, output_path: Option<PathBuf>) -> Result<()> {
@@ -352,7 +423,7 @@ pub async fn handle_diagnostics(session_id: &str, output_path: Option<PathBuf>) 
         PathBuf::from(format!("diagnostics_{}.json", session_id))
     };
 
-    let mut file = fs::File::create(&output_file).context(format!(
+    let mut file = open_diagnostics_output(&output_file).context(format!(
         "Failed to create output file: {}",
         output_file.display()
     ))?;
@@ -363,74 +434,6 @@ pub async fn handle_diagnostics(session_id: &str, output_path: Option<PathBuf>) 
     println!("Diagnostics report saved to: {}", output_file.display());
 
     Ok(())
-}
-
-fn export_session_to_markdown(
-    messages: Vec<goose::conversation::message::Message>,
-    session_name: &String,
-) -> String {
-    let mut markdown_output = String::new();
-
-    markdown_output.push_str(&format!("# Session Export: {}\n\n", session_name));
-
-    if messages.is_empty() {
-        markdown_output.push_str("*(This session has no messages)*\n");
-        return markdown_output;
-    }
-
-    markdown_output.push_str(&format!("*Total messages: {}*\n\n---\n\n", messages.len()));
-
-    // Track if the last message had tool requests to properly handle tool responses
-    let mut skip_next_if_tool_response = false;
-
-    for message in &messages {
-        // Check if this is a User message containing only ToolResponses
-        let is_only_tool_response = message.role == rmcp::model::Role::User
-            && message.content.iter().all(|content| {
-                matches!(
-                    content,
-                    goose::conversation::message::MessageContent::ToolResponse(_)
-                )
-            });
-
-        // If the previous message had tool requests and this one is just tool responses,
-        // don't create a new User section - we'll attach the responses to the tool calls
-        if skip_next_if_tool_response && is_only_tool_response {
-            // Export the tool responses without a User heading
-            markdown_output.push_str(&user_projected_message_to_markdown(message));
-            markdown_output.push_str("\n\n---\n\n");
-            skip_next_if_tool_response = false;
-            continue;
-        }
-
-        // Reset the skip flag - we'll update it below if needed
-        skip_next_if_tool_response = false;
-
-        // Output the role prefix except for tool response-only messages
-        if !is_only_tool_response {
-            let role_prefix = match message.role {
-                rmcp::model::Role::User => "### User:\n",
-                rmcp::model::Role::Assistant => "### Assistant:\n",
-            };
-            markdown_output.push_str(role_prefix);
-        }
-
-        // Add the message content
-        markdown_output.push_str(&user_projected_message_to_markdown(message));
-        markdown_output.push_str("\n\n---\n\n");
-
-        // Check if this message has any tool requests, to handle the next message differently
-        if message.content.iter().any(|content| {
-            matches!(
-                content,
-                goose::conversation::message::MessageContent::ToolRequest(_)
-            )
-        }) {
-            skip_next_if_tool_response = true;
-        }
-    }
-
-    markdown_output
 }
 
 /// Prompt the user to interactively select a session
@@ -446,7 +449,7 @@ pub async fn prompt_interactive_session_selection(
     }
 
     // Build the selection prompt
-    let mut selector = select("Select a session to export:");
+    let mut selector = select("Select a session");
 
     // Map to display text
     let display_map: std::collections::HashMap<String, Session> = sessions
@@ -471,13 +474,13 @@ pub async fn prompt_interactive_session_selection(
 
     // Add a cancel option
     let cancel_value = String::from("cancel");
-    selector = selector.item(cancel_value, "Cancel", "Cancel export");
+    selector = selector.item(cancel_value, "Cancel", "");
 
     // Get user selection
     let selected_display_text: String = selector.interact()?;
 
     if selected_display_text == "cancel" {
-        return Err(anyhow::anyhow!("Export canceled"));
+        return Err(anyhow::anyhow!("No session selected"));
     }
 
     // Retrieve the selected session
@@ -489,38 +492,78 @@ pub async fn prompt_interactive_session_selection(
 }
 
 #[cfg(test)]
-mod tests {
+mod diagnostics_output_tests {
     use super::*;
-    use goose::conversation::message::Message;
-    use goose::conversation::Conversation;
-    use rmcp::model::{Annotations, ContentBlock, Role, TextContent};
+    use tempfile::TempDir;
 
     #[test]
-    fn markdown_export_preserves_user_audience_tool_output() {
-        let user_output = ContentBlock::Text(
-            TextContent::new("user-visible output")
-                .with_annotations(Annotations::default().with_audience(vec![Role::User])),
-        );
-        let assistant_output = ContentBlock::Text(
-            TextContent::new("assistant-only output")
-                .with_annotations(Annotations::default().with_audience(vec![Role::Assistant])),
-        );
-        let conversation = Conversation::new_unvalidated([Message::user().with_tool_response(
-            "tool-1",
-            Ok(rmcp::model::CallToolResult::success(vec![
-                user_output,
-                assistant_output,
-                ContentBlock::text("shared output"),
-            ])),
-        )]);
+    fn creates_new_output_file() {
+        let temp_dir = TempDir::new().unwrap();
+        let output = temp_dir.path().join("diagnostics.json");
 
-        let markdown = export_session_to_markdown(
-            conversation.user_visible_messages(),
-            &"Audience export".to_string(),
-        );
+        let mut file = open_diagnostics_output(&output).unwrap();
+        file.write_all(b"diagnostics").unwrap();
+        drop(file);
 
-        assert!(markdown.contains("user-visible output"));
-        assert!(markdown.contains("shared output"));
-        assert!(!markdown.contains("assistant-only output"));
+        assert_eq!(fs::read(&output).unwrap(), b"diagnostics");
+    }
+
+    #[test]
+    fn truncates_existing_regular_output_file() {
+        let temp_dir = TempDir::new().unwrap();
+        let output = temp_dir.path().join("diagnostics.json");
+        fs::write(&output, "old diagnostics").unwrap();
+
+        let mut file = open_diagnostics_output(&output).unwrap();
+        file.write_all(b"new").unwrap();
+        drop(file);
+
+        assert_eq!(fs::read(&output).unwrap(), b"new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_existing_symlink_output() {
+        use std::os::unix::fs::symlink;
+
+        let temp_dir = TempDir::new().unwrap();
+        let target = temp_dir.path().join("target.json");
+        let output = temp_dir.path().join("diagnostics.json");
+        fs::write(&target, "preserve").unwrap();
+        symlink(&target, &output).unwrap();
+
+        assert!(open_diagnostics_output(&output).is_err());
+        assert_eq!(fs::read_to_string(target).unwrap(), "preserve");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_dangling_symlink_output() {
+        use std::os::unix::fs::symlink;
+
+        let temp_dir = TempDir::new().unwrap();
+        let target = temp_dir.path().join("missing.json");
+        let output = temp_dir.path().join("diagnostics.json");
+        symlink(&target, &output).unwrap();
+
+        assert!(open_diagnostics_output(&output).is_err());
+        assert!(!target.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn refuses_existing_symlink_output() {
+        use std::os::windows::fs::symlink_file;
+
+        let temp_dir = TempDir::new().unwrap();
+        let target = temp_dir.path().join("target.json");
+        let output = temp_dir.path().join("diagnostics.json");
+        fs::write(&target, "preserve").unwrap();
+        if symlink_file(&target, &output).is_err() {
+            return;
+        }
+
+        assert!(open_diagnostics_output(&output).is_err());
+        assert_eq!(fs::read_to_string(target).unwrap(), "preserve");
     }
 }

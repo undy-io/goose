@@ -3,7 +3,7 @@ import type {
   SaveRecipeResponse_unstable,
   ScanRecipeResponse_unstable,
   RecipeListEntryDto,
-} from '@aaif/goose-sdk';
+} from '@aaif/goose-acp-client';
 import { getAcpClient } from './acpConnection';
 
 let inFlightListRecipes: Promise<RecipeListEntryDto[]> | null = null;
@@ -126,7 +126,7 @@ export async function deleteRecipe(id: string): Promise<void> {
   }
 }
 
-export async function scheduleRecipe(id: string, cronSchedule?: string | null): Promise<void> {
+export async function scheduleRecipe(id: string, cronSchedule: string | null): Promise<void> {
   try {
     const client = await getAcpClient();
     await client.goose.recipesSchedule_unstable({ id, cron_schedule: cronSchedule });
@@ -137,7 +137,7 @@ export async function scheduleRecipe(id: string, cronSchedule?: string | null): 
 
 export async function setRecipeSlashCommand(
   id: string,
-  slashCommand?: string | null
+  slashCommand: string | null
 ): Promise<void> {
   try {
     const client = await getAcpClient();

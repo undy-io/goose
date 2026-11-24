@@ -94,10 +94,7 @@ type ContentIcon = {
 };
 
 export type SystemNotificationType =
-  | 'thinkingMessage'
-  | 'progressMessage'
-  | 'inlineMessage'
-  | 'creditsExhausted';
+  'thinkingMessage' | 'progressMessage' | 'inlineMessage' | 'creditsExhausted';
 
 export type SystemNotificationContent = {
   data?: unknown;
@@ -113,6 +110,7 @@ export type ActionRequiredData =
   | {
       actionType: 'toolConfirmation';
       arguments: JsonObject;
+      generation?: string;
       id: string;
       prompt?: string | null;
       toolName: string;
@@ -129,11 +127,6 @@ export type ActionRequiredData =
       id: string;
       user_data: unknown;
     };
-
-export type FrontendToolRequest = {
-  id: string;
-  toolCall: JsonObject;
-};
 
 export type ThinkingContent = {
   signature: string;
@@ -168,6 +161,7 @@ export type InferenceMetadata = {
   provider: string;
   requestedModel: string;
   resolvedModel?: string | null;
+  providerSessionId?: string | null;
 };
 
 /** Mirrors the backend `MessageUsage` schema (camelCase). */
@@ -186,7 +180,10 @@ export type MessageUsage = {
 
 export type MessageMetadata = {
   agentVisible: boolean;
+  fallbackContent?: boolean;
   inference?: InferenceMetadata | null;
+  operationLogs?: string[];
+  outputTokenLimitReached?: boolean;
   steer?: boolean;
   usage?: MessageUsage | null;
   userVisible: boolean;
@@ -199,7 +196,6 @@ export type MessageContent =
   | (ToolResponse & { type: 'toolResponse' })
   | (ToolConfirmationRequest & { type: 'toolConfirmationRequest' })
   | (ActionRequired & { type: 'actionRequired' })
-  | (FrontendToolRequest & { type: 'frontendToolRequest' })
   | (ThinkingContent & { type: 'thinking' })
   | (RedactedThinkingContent & { type: 'redactedThinking' })
   | (SystemNotificationContent & { type: 'systemNotification' });
@@ -258,9 +254,35 @@ export type ToolConfirmationRequestContent = ToolConfirmationRequest & {
 };
 export type NotificationEvent = Extract<MessageEvent, { type: 'Notification' }>;
 
+export type LiveOutputNotificationParams = {
+  sequence: number;
+  chunks: LiveOutputNotificationChunk[];
+  truncated: boolean;
+};
+
+export type LiveOutputNotificationChunk = {
+  stream: 'stdout' | 'stderr';
+  output: string;
+};
+
+export type ImageMessageContent = Extract<Message['content'][number], { type: 'image' }>;
+
 export interface ImageData {
-  data: string; // base64 encoded image data
+  data: string;
   mimeType: string;
+  _meta?: ImageMessageContent['_meta'];
+  annotations?: ImageMessageContent['annotations'];
+}
+
+export function imageDataFromMessage(message: Message): ImageData[] {
+  return message.content
+    .filter((c): c is ImageMessageContent => c.type === 'image')
+    .map((c) => ({
+      data: c.data,
+      mimeType: c.mimeType,
+      ...(c._meta ? { _meta: c._meta } : {}),
+      ...(c.annotations ? { annotations: c.annotations } : {}),
+    }));
 }
 
 export interface UserInput {
@@ -281,6 +303,8 @@ export function createUserMessage(text: string, images?: ImageData[]): Message {
         type: 'image',
         data: img.data,
         mimeType: img.mimeType,
+        ...(img._meta ? { _meta: img._meta } : {}),
+        ...(img.annotations ? { annotations: img.annotations } : {}),
       });
     });
   }
@@ -374,6 +398,7 @@ export function getToolConfirmationRequestContent(
 }
 
 export interface ToolConfirmationData {
+  generation?: string;
   id: string;
   toolName: string;
   arguments: Record<string, unknown>;
@@ -394,6 +419,7 @@ export function getAnyToolConfirmationData(message: Message): ToolConfirmationDa
   const actionRequired = getToolConfirmationContent(message);
   if (actionRequired && actionRequired.data.actionType === 'toolConfirmation') {
     return {
+      generation: actionRequired.data.generation,
       id: actionRequired.data.id,
       toolName: actionRequired.data.toolName,
       arguments: actionRequired.data.arguments,
@@ -401,15 +427,6 @@ export function getAnyToolConfirmationData(message: Message): ToolConfirmationDa
     };
   }
 
-  return undefined;
-}
-
-export function getToolConfirmationId(
-  content: ActionRequired & { type: 'actionRequired' }
-): string | undefined {
-  if (content.data.actionType === 'toolConfirmation') {
-    return content.data.id;
-  }
   return undefined;
 }
 
@@ -441,9 +458,4 @@ export function getElicitationContent(
     (content): content is ActionRequired & { type: 'actionRequired' } =>
       content.type === 'actionRequired' && content.data.actionType === 'elicitation'
   );
-}
-
-export function hasCompletedToolCalls(message: Message): boolean {
-  const toolRequests = getToolRequests(message);
-  return toolRequests.length > 0;
 }
