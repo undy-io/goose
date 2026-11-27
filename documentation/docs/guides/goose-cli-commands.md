@@ -675,6 +675,26 @@ and `serve`. Delegates use native foreground parallel execution: pending sibling
 run concurrently while the parent waits, with no nested delegation. See the
 fork's `CUSTOM_DISTROS.md` for the profile contract.
 
+The Hydra fork optionally exposes the same live ACP server over HTTP while
+retaining stdio:
+
+```bash
+GOOSE_SERVER__SECRET_KEY='a-long-random-secret' \
+goose acp --http-listen 127.0.0.1:3284
+```
+
+`GOOSE_ACP_HTTP_LISTEN` supplies the address when `--http-listen` is omitted.
+Use an IP address and port (bracket IPv6 addresses). Without either setting,
+no HTTP listener or secret is required. HTTP uses `/acp` and the existing
+`X-Secret-Key` authentication and origin policy; this option does not configure
+TLS. The bound endpoint is printed on stderr; stdout remains ACP protocol data.
+
+Both connections share native sessions and running operations. Ordinary ACP
+methods retain their attachment semantics. Stdio completion ends the process;
+an external disconnect leaves stdio running. A serving failure exits nonzero
+without waiting for open input or HTTP peers, and makes no graceful-drainage
+guarantee. This transport adds no pause, editing or compaction operations.
+
 :::info
 This command is automatically invoked by ACP-compatible clients and is not typically run directly by users. The client manages the lifecycle of the `goose acp` process. See [Set up goose in Zed](/docs/guides/zed) for an editor setup example, or [Build an app with goose](/docs/gdk/acp) to create your own client.
 :::

@@ -48,9 +48,39 @@ use goose::agents::Container;
 use goose::session::session_manager::SessionType;
 use goose::session::SessionManager;
 use std::io::Read;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 #[cfg(feature = "acp-http")]
 const GOOSE_SERVER_SECRET_KEY_ENV: &str = "GOOSE_SERVER__SECRET_KEY";
+
+fn acp_http_address(
+    explicit: Option<SocketAddr>,
+    environment: Option<&std::ffi::OsStr>,
+) -> Result<Option<SocketAddr>> {
+    if !cfg!(feature = "acp-http") && (explicit.is_some() || environment.is_some()) {
+        anyhow::bail!("HTTP ACP requires a build with acp-http support");
+    }
+    if explicit.is_some() {
+        return Ok(explicit);
+    }
+    environment
+        .map(|value| {
+            value
+                .to_str()
+                .and_then(|value| value.parse().ok())
+                .ok_or_else(|| anyhow::anyhow!("GOOSE_ACP_HTTP_LISTEN must be an IP:PORT address"))
+        })
+        .transpose()
+}
+
+#[cfg(feature = "acp-http")]
+fn acp_http_secret(value: Option<&str>) -> Result<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow::anyhow!("HTTP ACP requires nonblank {GOOSE_SERVER_SECRET_KEY_ENV}"))
+}
 
 #[cfg(feature = "acp-http")]
 fn generate_serve_secret_key() -> String {
@@ -857,6 +887,14 @@ enum Command {
 
         #[arg(long, help = "Enable scheduled recipe execution")]
         enable_scheduler: bool,
+
+        #[cfg(feature = "acp-http")]
+        #[arg(
+            long,
+            value_name = "IP:PORT",
+            help = "Also serve authenticated ACP over HTTP"
+        )]
+        http_listen: Option<SocketAddr>,
     },
 
     /// Share or connect to agents peer-to-peer over iroh
@@ -2787,14 +2825,50 @@ pub async fn cli() -> anyhow::Result<()> {
             enable_scheduler,
             no_platform_tools,
             delegate_profiles,
+            #[cfg(feature = "acp-http")]
+            http_listen,
         }) => {
-            goose::acp::server::run(
-                builtins,
-                enable_scheduler,
-                !no_platform_tools,
-                DelegationProfileCatalog::load(delegate_profiles)?,
-            )
-            .await
+            #[cfg(not(feature = "acp-http"))]
+            let http_listen = None;
+            let address = acp_http_address(
+                http_listen,
+                std::env::var_os("GOOSE_ACP_HTTP_LISTEN").as_deref(),
+            )?;
+            let profiles = DelegationProfileCatalog::load(delegate_profiles)?;
+            #[cfg(feature = "acp-http")]
+            if let Some(address) = address {
+                let secret =
+                    acp_http_secret(std::env::var(GOOSE_SERVER_SECRET_KEY_ENV).ok().as_deref())?;
+                let listener = tokio::net::TcpListener::bind(address)
+                    .await
+                    .map_err(|error| {
+                        anyhow::anyhow!("Cannot bind HTTP ACP listener at {address}: {error}")
+                    })?;
+                eprintln!(
+                    "ACP HTTP listening at http://{}/acp",
+                    listener.local_addr()?
+                );
+                let result = goose::acp::server::run_with_http(
+                    builtins,
+                    enable_scheduler,
+                    !no_platform_tools,
+                    profiles,
+                    listener,
+                    secret,
+                )
+                .await;
+                if let Err(error) = &result {
+                    if error.is::<goose::acp::server::AcpServingFailure>() {
+                        use std::io::Write;
+                        let _ = writeln!(std::io::stderr().lock(), "Error: {error:#}");
+                        std::process::exit(1);
+                    }
+                }
+                return result;
+            }
+            #[cfg(not(feature = "acp-http"))]
+            let _ = address;
+            goose::acp::server::run(builtins, enable_scheduler, !no_platform_tools, profiles).await
         }
         #[cfg(feature = "roaming")]
         Some(Command::Roam { command }) => handle_roam_command(command).await,
@@ -2919,6 +2993,52 @@ pub async fn cli() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn acp_http_selection_is_explicit_and_validated() {
+        use std::ffi::OsStr;
+        assert_eq!(acp_http_address(None, None).unwrap(), None);
+        assert!(acp_http_address(None, Some(OsStr::new(""))).is_err());
+        assert!(acp_http_address(None, Some(OsStr::new("invalid"))).is_err());
+        #[cfg(feature = "acp-http")]
+        {
+            let selected = "[::1]:3456".parse().unwrap();
+            assert_eq!(
+                acp_http_address(Some(selected), Some(OsStr::new("invalid"))).unwrap(),
+                Some(selected)
+            );
+            assert_eq!(
+                acp_http_address(None, Some(OsStr::new("[::1]:3456"))).unwrap(),
+                Some(selected)
+            );
+            for value in [None, Some(""), Some(" \n")] {
+                assert!(acp_http_secret(value).is_err());
+            }
+            assert_eq!(
+                acp_http_secret(Some("  selected-secret\n")).unwrap(),
+                "selected-secret"
+            );
+            let cli = Cli::try_parse_from([
+                "goose",
+                "acp",
+                "--http-listen",
+                "[::1]:3456",
+                "--no-platform-tools",
+            ])
+            .unwrap();
+            assert!(
+                matches!(cli.command, Some(Command::Acp { http_listen: Some(address), no_platform_tools: true, .. }) if address == selected)
+            );
+            assert!(Cli::try_parse_from(["goose", "acp", "--http-listen", "invalid"]).is_err());
+        }
+        #[cfg(not(feature = "acp-http"))]
+        assert!(acp_http_address(None, Some(OsStr::new("127.0.0.1:3456"))).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            assert!(acp_http_address(None, Some(OsStr::from_bytes(b"\xff"))).is_err());
+        }
+    }
 
     #[test]
     fn completion_command_accepts_nushell_alias() {

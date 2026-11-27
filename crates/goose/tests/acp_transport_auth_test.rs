@@ -7,11 +7,33 @@ use axum::http::{HeaderValue, Method, Request, Response, StatusCode};
 use axum::Router;
 use goose::acp::server::AcpBuiltinSelection;
 use goose::acp::server_factory::{AcpServer, AcpServerFactoryConfig};
-use goose::acp::transport::{create_acp_router, create_router};
+use goose::acp::transport::{create_acp_router, create_authenticated_acp_router, create_router};
 use goose::agents::GoosePlatform;
 use tower::ServiceExt;
 
 const SECRET: &str = "test-secret-token";
+
+#[tokio::test]
+async fn combined_transport_router_requires_its_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Arc::new(AcpServer::new(AcpServerFactoryConfig {
+        builtins: AcpBuiltinSelection::default(),
+        config_dir: dir.path().join("config"),
+        goose_platform: GoosePlatform::GooseCli,
+        additional_source_roots: Vec::new(),
+        session_cwd: None,
+        enable_scheduler: false,
+    }));
+    let router = create_authenticated_acp_router(server, SECRET.to_string());
+    assert_eq!(
+        send(&router, Method::GET, "/acp", &[]).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_ne!(
+        send(&router, Method::GET, "/acp", &[("X-Secret-Key", SECRET)]).await,
+        StatusCode::UNAUTHORIZED
+    );
+}
 
 fn test_router(require_token: bool, dir: &tempfile::TempDir) -> Router {
     test_router_with_origins(require_token, dir, Vec::new())

@@ -456,14 +456,17 @@ These variables configure the [Langfuse integration for observability](/docs/tut
 
 ## goose ACP Server
 
-These variables configure the `goose serve` ACP server process. They are alternatives to the equivalent `goose serve` flags, and are most often used when [running a remote goose server](/docs/guides/remote-goose-server) and connecting goose Desktop to it.
+These variables configure `goose serve` and the Hydra fork's optional HTTP
+listener alongside `goose acp`. TLS settings apply to `goose serve` only. See
+[running a remote goose server](/docs/guides/remote-goose-server) for Desktop use.
 
 | Variable | Purpose | Values | Default |
 |----------|---------|---------|---------|
 | `GOOSE_TLS` | Equivalent to `goose serve --tls`. Recommended for remote servers. | `true`, `false` | `false` |
 | `GOOSE_TLS_CERT_PATH` | Equivalent to `goose serve --tls-cert-path`. Must be used with `GOOSE_TLS_KEY_PATH`; setting it enables TLS. | File path | None |
 | `GOOSE_TLS_KEY_PATH` | Equivalent to `goose serve --tls-key-path`. Must be used with `GOOSE_TLS_CERT_PATH`; setting it enables TLS. | File path | None |
-| `GOOSE_SERVER__SECRET_KEY` | Shared secret required by the ACP endpoint unless `--dangerously-unauthenticated` is used. | Secret string | Required |
+| `GOOSE_SERVER__SECRET_KEY` | Shared secret required for HTTP ACP. Only `goose serve` supports the `--dangerously-unauthenticated` bypass. | Secret string | Required when HTTP is selected |
+| `GOOSE_ACP_HTTP_LISTEN` | Hydra fork: optional HTTP address alongside `goose acp` stdio; explicit `--http-listen` takes precedence. Requires `GOOSE_SERVER__SECRET_KEY`. | IP:port | None |
 
 **Examples**
 

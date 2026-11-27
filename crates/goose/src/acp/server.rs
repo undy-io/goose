@@ -2800,17 +2800,12 @@ impl agent_client_protocol::ConnectTo<Client> for LazyAcpConnection {
     }
 }
 
-pub async fn run(
+fn configured_server(
     builtins: Vec<String>,
     enable_scheduler: bool,
     platform_tools_enabled: bool,
     delegation_profiles: crate::agents::DelegationProfileCatalog,
-) -> Result<()> {
-    info!("listening on stdio");
-
-    let outgoing = tokio::io::stdout().compat_write();
-    let incoming = tokio::io::stdin().compat();
-
+) -> Arc<crate::acp::server_factory::AcpServer> {
     let server = crate::acp::server_factory::AcpServer::new(
         crate::acp::server_factory::AcpServerFactoryConfig {
             builtins: AcpBuiltinSelection::from_requested(builtins),
@@ -2826,11 +2821,126 @@ pub async fn run(
     } else {
         server.without_platform_tools()
     };
-    let connection = server
-        .with_delegation_profiles(delegation_profiles)
-        .create_connection()
-        .await?;
+    Arc::new(server.with_delegation_profiles(delegation_profiles))
+}
+
+pub async fn run(
+    builtins: Vec<String>,
+    enable_scheduler: bool,
+    platform_tools_enabled: bool,
+    delegation_profiles: crate::agents::DelegationProfileCatalog,
+) -> Result<()> {
+    let server = configured_server(
+        builtins,
+        enable_scheduler,
+        platform_tools_enabled,
+        delegation_profiles,
+    );
+    let connection = server.create_connection().await?;
+    info!("listening on stdio");
+    let outgoing = tokio::io::stdout().compat_write();
+    let incoming = tokio::io::stdin().compat();
     serve(connection, incoming, outgoing).await
+}
+
+/// Marks failures after combined serving starts, when Tokio may own an
+/// uncancellable stdin read. The CLI must exit instead of dropping its runtime.
+#[cfg(feature = "acp-http")]
+#[derive(Debug)]
+pub struct AcpServingFailure;
+
+#[cfg(feature = "acp-http")]
+impl std::fmt::Display for AcpServingFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("combined ACP serving failed")
+    }
+}
+
+#[cfg(feature = "acp-http")]
+impl std::error::Error for AcpServingFailure {}
+
+#[cfg(feature = "acp-http")]
+pub async fn run_with_http(
+    builtins: Vec<String>,
+    enable_scheduler: bool,
+    platform_tools_enabled: bool,
+    delegation_profiles: crate::agents::DelegationProfileCatalog,
+    listener: tokio::net::TcpListener,
+    secret_key: String,
+) -> Result<()> {
+    serve_with_http(
+        configured_server(
+            builtins,
+            enable_scheduler,
+            platform_tools_enabled,
+            delegation_profiles,
+        ),
+        listener,
+        secret_key,
+        tokio::io::stdin().compat(),
+        tokio::io::stdout().compat_write(),
+    )
+    .await
+}
+
+#[cfg(feature = "acp-http")]
+pub async fn serve_with_http<R, W>(
+    server: Arc<crate::acp::server_factory::AcpServer>,
+    listener: tokio::net::TcpListener,
+    secret_key: String,
+    read: R,
+    write: W,
+) -> Result<()>
+where
+    R: futures::AsyncRead + Unpin + Send + 'static,
+    W: futures::AsyncWrite + Unpin + Send + 'static,
+{
+    let connection = server.create_connection().await?;
+    let router = crate::acp::transport::create_authenticated_acp_router(server, secret_key);
+    let http = tokio::spawn(async move { axum::serve(listener, router).await });
+    serve_stdio_with_http(serve(connection, read, write), http).await
+}
+
+#[cfg(feature = "acp-http")]
+async fn serve_stdio_with_http(
+    stdio: impl std::future::Future<Output = Result<()>>,
+    http: tokio::task::JoinHandle<std::io::Result<()>>,
+) -> Result<()> {
+    use anyhow::Context;
+
+    let mut http = tokio_util::task::AbortOnDropHandle::new(http);
+    let result = tokio::select! {
+        biased;
+        result = &mut http => Err(http_serving_failure(result)),
+        result = stdio => {
+            http.abort();
+            match http.await {
+                Err(error) if error.is_cancelled() => result,
+                stopped => {
+                    let http_error = http_serving_failure(stopped);
+                    match result {
+                        Ok(()) => Err(http_error),
+                        Err(primary) => {
+                            error!("Independent ACP HTTP failure: {http_error:#}");
+                            Err(primary)
+                        }
+                    }
+                }
+            }
+        }
+    };
+    result.context(AcpServingFailure)
+}
+
+#[cfg(feature = "acp-http")]
+fn http_serving_failure(
+    result: std::result::Result<std::io::Result<()>, tokio::task::JoinError>,
+) -> anyhow::Error {
+    match result {
+        Ok(Ok(())) => anyhow::anyhow!("ACP HTTP listener stopped unexpectedly"),
+        Ok(Err(error)) => anyhow::Error::new(error).context("ACP HTTP listener failed"),
+        Err(error) => anyhow::Error::new(error).context("ACP HTTP listener task failed"),
+    }
 }
 
 #[cfg(test)]
@@ -2850,6 +2960,35 @@ mod tests {
     use std::path::PathBuf;
     use tempfile::NamedTempFile;
     use test_case::test_case;
+
+    #[cfg(feature = "acp-http")]
+    #[tokio::test]
+    async fn combined_serving_settles_listener_and_preserves_stdio_failure() {
+        let http = tokio::spawn(std::future::pending::<std::io::Result<()>>());
+        let observed = http.abort_handle();
+        let error = serve_stdio_with_http(async { anyhow::bail!("stdio output failed") }, http)
+            .await
+            .unwrap_err();
+        assert!(observed.is_finished());
+        assert!(error.is::<AcpServingFailure>());
+        assert!(format!("{error:#}").contains("stdio output failed"));
+    }
+
+    #[cfg(feature = "acp-http")]
+    #[tokio::test]
+    async fn combined_serving_rejects_unexpected_http_completion_and_panic() {
+        for panic in [false, true] {
+            let http = tokio::spawn(async move {
+                assert!(!panic, "listener panicked");
+                Ok(())
+            });
+            let error = serve_stdio_with_http(std::future::pending(), http)
+                .await
+                .unwrap_err();
+            assert!(error.is::<AcpServingFailure>());
+            assert!(format!("{error:#}").contains(if panic { "panicked" } else { "unexpectedly" }));
+        }
+    }
 
     #[derive(Debug)]
     struct AsyncEffortProvider {
