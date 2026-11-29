@@ -229,8 +229,7 @@ pub async fn compact_messages(
         {
             let mut carried = turn_context.clone();
             carried.id = None;
-            // Storage reloads order by created_timestamp; the copy must keep
-            // its appended position, not resurface at the original event's time.
+            // Keep the copied event's timestamp aligned with its new position.
             if let Some(latest) = final_messages.iter().map(|msg| msg.created).max() {
                 carried.created = carried.created.max(latest);
             }

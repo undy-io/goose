@@ -11,6 +11,7 @@ const RECENT_MESSAGE_SNIPPET_SCAN_LIMIT: usize = 8;
 #[derive(Debug, sqlx::FromRow)]
 struct RecentMessageRow {
     row_id: i64,
+    message_order: i64,
     session_id: String,
     role: String,
     content_json: String,
@@ -65,12 +66,12 @@ async fn recent_message_rows(
     }
 
     let branch = r#"
-        SELECT row_id, session_id, role, content_json, created_timestamp, metadata_json, message_id
+        SELECT row_id, message_order, session_id, role, content_json, created_timestamp, metadata_json, message_id
         FROM (
-            SELECT id AS row_id, session_id, role, content_json, created_timestamp, metadata_json, message_id
+            SELECT id AS row_id, message_order, session_id, role, content_json, created_timestamp, metadata_json, message_id
             FROM messages
             WHERE session_id = ?
-            ORDER BY created_timestamp DESC, id DESC
+            ORDER BY message_order DESC, id DESC
             LIMIT ?
         )
     "#;
@@ -89,7 +90,7 @@ async fn recent_message_rows(
     rows.sort_by(|left, right| {
         left.session_id
             .cmp(&right.session_id)
-            .then_with(|| right.created_timestamp.cmp(&left.created_timestamp))
+            .then_with(|| right.message_order.cmp(&left.message_order))
             .then_with(|| right.row_id.cmp(&left.row_id))
     });
     Ok(rows)
@@ -356,14 +357,27 @@ mod tests {
             .await
             .unwrap();
 
-        let conversation = Conversation::new_unvalidated(vec![
+        let mut messages = vec![message_at(
             Message::user().with_text("first user prompt"),
-            Message::assistant().with_text("assistant reply here"),
+            3_000,
+        )];
+        messages.extend((0..RECENT_MESSAGE_SNIPPET_SCAN_LIMIT).map(|index| {
+            message_at(
+                Message::assistant().with_text(format!("earlier reply {index}")),
+                4_000,
+            )
+        }));
+        messages.extend([
+            message_at(
+                Message::assistant().with_text("assistant reply here"),
+                1_000,
+            ),
             Message::assistant().with_tool_request("t1", Ok(CallToolRequestParams::new("shell"))),
             Message::assistant()
                 .with_text("hidden compacted summary")
                 .with_metadata(MessageMetadata::agent_only()),
         ]);
+        let conversation = Conversation::new_unvalidated(messages);
         sm.replace_conversation(&id, &conversation).await.unwrap();
 
         assert_eq!(
@@ -507,8 +521,8 @@ mod tests {
         let pool = sm.storage().pool().await.unwrap();
         sqlx::query(
             r#"
-            INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp, metadata_json)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp, metadata_json, message_order)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
         "#,
         )
         .bind("invalid-content")
@@ -517,6 +531,7 @@ mod tests {
         .bind("not valid json")
         .bind(2_000_i64)
         .bind("{}")
+        .bind(1_i64)
         .execute(pool)
         .await
         .unwrap();

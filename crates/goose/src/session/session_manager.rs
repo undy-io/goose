@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use tracing::{info, warn};
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 18;
+pub const CURRENT_SCHEMA_VERSION: i32 = 19;
 pub const SESSIONS_FOLDER: &str = "sessions";
 pub const DB_NAME: &str = "sessions.db";
 const MILLISECOND_TIMESTAMP_THRESHOLD: i64 = 10_000_000_000;
@@ -44,6 +44,90 @@ pub enum SessionCreationError {
         #[source]
         source: sqlx::Error,
     },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoredContextError {
+    #[error("message reference must be a positive 64-bit integer")]
+    InvalidReference,
+    #[error("message page limit must be between 1 and 100")]
+    InvalidLimit,
+    #[error("session not found")]
+    SessionNotFound,
+    #[error("message occurrence not found in session")]
+    MessageNotFound,
+}
+
+#[derive(Debug)]
+pub struct StoredMessage {
+    pub reference: String,
+    pub order: i64,
+    pub message: Message,
+}
+
+#[derive(Debug)]
+pub struct StoredMessagePage {
+    pub messages: Vec<StoredMessage>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct StoredInstructions {
+    pub system_prompt_override: Option<String>,
+    pub system_prompt_extras: IndexMap<String, String>,
+}
+
+#[derive(sqlx::FromRow)]
+struct StoredMessageRow {
+    id: i64,
+    message_order: i64,
+    role: String,
+    content_json: String,
+    created_timestamp: i64,
+    metadata_json: Option<String>,
+    message_id: Option<String>,
+}
+
+impl StoredMessageRow {
+    fn decode_message(self) -> Result<Option<Message>> {
+        let role = match self.role.as_str() {
+            "user" => Role::User,
+            "assistant" => Role::Assistant,
+            _ => return Ok(None),
+        };
+        let mut message = Message::new(
+            role,
+            self.created_timestamp,
+            serde_json::from_str(&self.content_json)?,
+        );
+        message.metadata = self
+            .metadata_json
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default();
+        message.id = self.message_id;
+        Ok(Some(message))
+    }
+
+    fn into_stored(self) -> Result<StoredMessage> {
+        let reference = self.id.to_string();
+        let order = self.message_order;
+        let message = self
+            .decode_message()?
+            .ok_or_else(|| anyhow::anyhow!("unsupported stored message role"))?;
+        Ok(StoredMessage {
+            reference,
+            order,
+            message,
+        })
+    }
+}
+
+fn parse_message_reference(reference: &str) -> Result<i64> {
+    reference
+        .parse::<i64>()
+        .ok()
+        .filter(|id| *id > 0)
+        .ok_or_else(|| StoredContextError::InvalidReference.into())
 }
 
 #[derive(
@@ -487,6 +571,33 @@ impl SessionManager {
 
     pub async fn get_session(&self, id: &str, include_messages: bool) -> Result<Session> {
         self.storage.get_session(id, include_messages).await
+    }
+
+    /// Read stored occurrences without loading a live session or preparing inference.
+    pub async fn list_stored_messages(
+        &self,
+        session_id: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<StoredMessagePage> {
+        self.storage
+            .list_stored_messages(session_id, after, limit)
+            .await
+    }
+
+    /// References belong to this database and session; replacement retires them.
+    pub async fn read_stored_message(
+        &self,
+        session_id: &str,
+        reference: &str,
+    ) -> Result<StoredMessage> {
+        self.storage
+            .read_stored_message(session_id, reference)
+            .await
+    }
+
+    pub async fn read_stored_instructions(&self, session_id: &str) -> Result<StoredInstructions> {
+        self.storage.read_stored_instructions(session_id).await
     }
 
     pub fn update(&self, id: &str) -> SessionUpdateBuilder<'_> {
@@ -1218,6 +1329,7 @@ impl SessionStorage {
                 role TEXT NOT NULL,
                 content_json TEXT NOT NULL,
                 created_timestamp INTEGER NOT NULL,
+                message_order INTEGER NOT NULL DEFAULT 0,
                 timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 tokens INTEGER,
                 metadata_json TEXT
@@ -1259,6 +1371,11 @@ impl SessionStorage {
             .await?;
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_messages_session_created ON messages(session_id, created_timestamp, id)",
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_messages_session_order ON messages(session_id, message_order, id)",
         )
         .execute(&mut *tx)
         .await?;
@@ -1783,6 +1900,22 @@ impl SessionStorage {
             18 => {
                 Self::create_session_tags_table(tx).await?;
             }
+            19 => {
+                sqlx::query(
+                    "ALTER TABLE messages ADD COLUMN message_order INTEGER NOT NULL DEFAULT 0",
+                )
+                .execute(&mut **tx)
+                .await?;
+                sqlx::query(
+                    "WITH ordered AS (SELECT id, ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY created_timestamp, id) - 1 AS position FROM messages) \
+                     UPDATE messages SET message_order = (SELECT position FROM ordered WHERE ordered.id = messages.id)",
+                )
+                .execute(&mut **tx)
+                .await?;
+                sqlx::query("CREATE INDEX idx_messages_session_order ON messages(session_id, message_order, id)")
+                    .execute(&mut **tx)
+                    .await?;
+            }
             _ => {
                 anyhow::bail!("Unknown migration version: {}", version);
             }
@@ -2177,39 +2310,129 @@ impl SessionStorage {
         Ok(query.execute(pool).await?.rows_affected() == 1)
     }
 
+    async fn check_stored_session(
+        connection: &mut sqlx::sqlite::SqliteConnection,
+        session_id: &str,
+    ) -> Result<()> {
+        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?)")
+            .bind(session_id)
+            .fetch_one(connection)
+            .await?;
+        if !exists {
+            return Err(StoredContextError::SessionNotFound.into());
+        }
+        Ok(())
+    }
+
+    async fn list_stored_messages(
+        &self,
+        session_id: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<StoredMessagePage> {
+        if !(1..=100).contains(&limit) {
+            return Err(StoredContextError::InvalidLimit.into());
+        }
+        let after_id = after.map(parse_message_reference).transpose()?;
+        let mut tx = self.pool().await?.begin().await?;
+        Self::check_stored_session(&mut tx, session_id).await?;
+        let after_order: Option<i64> = if let Some(id) = after_id {
+            Some(
+                sqlx::query_scalar(
+                    "SELECT message_order FROM messages WHERE session_id = ? AND id = ?",
+                )
+                .bind(session_id)
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or(StoredContextError::MessageNotFound)?,
+            )
+        } else {
+            None
+        };
+        let mut rows = sqlx::query_as::<_, StoredMessageRow>(
+            "SELECT id, message_order, role, content_json, created_timestamp, metadata_json, message_id \
+             FROM messages WHERE session_id = ? AND (? IS NULL OR (message_order, id) > (?, ?)) \
+             ORDER BY message_order, id LIMIT ?",
+        )
+        .bind(session_id)
+        .bind(after_order)
+        .bind(after_order)
+        .bind(after_id)
+        .bind((limit + 1) as i64)
+        .fetch_all(&mut *tx)
+        .await?;
+        let has_more = rows.len() > limit;
+        if has_more {
+            rows.pop();
+        }
+        tx.commit().await?;
+        let next_cursor = if has_more {
+            rows.last().map(|row| row.id.to_string())
+        } else {
+            None
+        };
+        Ok(StoredMessagePage {
+            messages: rows
+                .into_iter()
+                .map(StoredMessageRow::into_stored)
+                .collect::<Result<_>>()?,
+            next_cursor,
+        })
+    }
+
+    async fn read_stored_message(
+        &self,
+        session_id: &str,
+        reference: &str,
+    ) -> Result<StoredMessage> {
+        let id = parse_message_reference(reference)?;
+        let mut tx = self.pool().await?.begin().await?;
+        Self::check_stored_session(&mut tx, session_id).await?;
+        let row = sqlx::query_as::<_, StoredMessageRow>(
+            "SELECT id, message_order, role, content_json, created_timestamp, metadata_json, message_id \
+             FROM messages WHERE session_id = ? AND id = ?",
+        )
+        .bind(session_id)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(StoredContextError::MessageNotFound)?;
+        tx.commit().await?;
+        row.into_stored()
+    }
+
+    async fn read_stored_instructions(&self, session_id: &str) -> Result<StoredInstructions> {
+        let (system_prompt_override, extras): (Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT system_prompt_override, system_prompt_extras_json FROM sessions WHERE id = ?",
+        )
+        .bind(session_id)
+        .fetch_optional(self.pool().await?)
+        .await?
+        .ok_or(StoredContextError::SessionNotFound)?;
+        Ok(StoredInstructions {
+            system_prompt_override,
+            system_prompt_extras: extras
+                .map(|json| serde_json::from_str(&json))
+                .transpose()?
+                .unwrap_or_default(),
+        })
+    }
+
     async fn get_conversation(&self, session_id: &str) -> Result<Conversation> {
         let pool = self.pool().await?;
-        let rows = sqlx::query_as::<_, (String, String, i64, Option<String>, Option<String>)>(
-            // Order by created_timestamp, then by id to break ties. created_timestamp is in seconds,
-            // so messages created in the same second (e.g., tool request and response) need to
-            // maintain their insertion order via the auto-increment id.
-            "SELECT role, content_json, created_timestamp, metadata_json, message_id FROM messages WHERE session_id = ? ORDER BY created_timestamp, id",
+        let rows = sqlx::query_as::<_, StoredMessageRow>(
+            "SELECT id, message_order, role, content_json, created_timestamp, metadata_json, message_id FROM messages WHERE session_id = ? ORDER BY message_order, id",
         )
             .bind(session_id)
             .fetch_all(pool)
             .await?;
 
         let mut messages = Vec::new();
-        for (role_str, content_json, created_timestamp, metadata_json, message_id) in
-            rows.into_iter()
-        {
-            let role = match role_str.as_str() {
-                "user" => Role::User,
-                "assistant" => Role::Assistant,
-                _ => continue,
-            };
-
-            let content = serde_json::from_str(&content_json)?;
-            let metadata = metadata_json
-                .and_then(|json| serde_json::from_str(&json).ok())
-                .unwrap_or_default();
-
-            let mut message = Message::new(role, created_timestamp, content);
-            message.metadata = metadata;
-            if let Some(id) = message_id {
-                message = message.with_id(id);
+        for row in rows {
+            if let Some(message) = row.decode_message()? {
+                messages.push(message);
             }
-            messages.push(message);
         }
 
         Ok(Conversation::new_unvalidated(messages))
@@ -2227,16 +2450,19 @@ impl SessionStorage {
         let metadata_json = serde_json::to_string(
             &super::durable_tool_metadata::metadata_for_storage(message, &response_ids),
         )?;
-        // Messages are read back ordered by (created_timestamp, id), so one built
-        // before the messages it is appended after would sort ahead of them —
-        // operations do that whenever they prepare a reply and fill it in while a
-        // tool runs. Never move a message ahead of what is already stored.
+        // Preserve the native timestamp clamp independently of conversation order.
         let latest: Option<i64> =
             sqlx::query_scalar("SELECT MAX(created_timestamp) FROM messages WHERE session_id = ?")
                 .bind(session_id)
                 .fetch_one(&mut *tx)
                 .await?;
         let created = message.created.max(latest.unwrap_or(message.created));
+        let order: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(message_order), -1) + 1 FROM messages WHERE session_id = ?",
+        )
+        .bind(session_id)
+        .fetch_one(&mut *tx)
+        .await?;
 
         let message_id = message
             .id
@@ -2245,8 +2471,8 @@ impl SessionStorage {
 
         sqlx::query(
             r#"
-            INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp, metadata_json)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp, metadata_json, message_order)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
         "#,
         )
         .bind(message_id)
@@ -2255,6 +2481,7 @@ impl SessionStorage {
         .bind(serde_json::to_string(&message.content)?)
         .bind(created)
         .bind(metadata_json)
+        .bind(order)
         .execute(&mut *tx)
         .await?;
 
@@ -2279,7 +2506,7 @@ impl SessionStorage {
         let mut messages = Vec::new();
         let mut row_ids = Vec::new();
         let mut rows = sqlx::query_as::<_, (i64, String, String, Option<String>)>(
-            "SELECT id, role, content_json, metadata_json FROM messages WHERE session_id = ? ORDER BY created_timestamp DESC, id DESC",
+            "SELECT id, role, content_json, metadata_json FROM messages WHERE session_id = ? ORDER BY message_order DESC, id DESC",
         )
         .bind(session_id)
         .fetch(&mut *tx);
@@ -2333,7 +2560,9 @@ impl SessionStorage {
             .await?;
 
         let answered = super::durable_tool_metadata::answered_tool_ids(conversation.messages());
-        for (message, answered) in conversation.messages().iter().zip(&answered) {
+        for (order, (message, answered)) in
+            conversation.messages().iter().zip(&answered).enumerate()
+        {
             let metadata_json = serde_json::to_string(
                 &super::durable_tool_metadata::metadata_for_storage(message, answered),
             )?;
@@ -2345,8 +2574,8 @@ impl SessionStorage {
 
             sqlx::query(
                 r#"
-            INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp, metadata_json)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp, metadata_json, message_order)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
         "#,
             )
             .bind(message_id)
@@ -2355,6 +2584,7 @@ impl SessionStorage {
             .bind(serde_json::to_string(&message.content)?)
             .bind(message.created)
             .bind(metadata_json)
+            .bind(order as i64)
             .execute(&mut *tx)
             .await?;
         }
@@ -2382,6 +2612,12 @@ impl SessionStorage {
         let answered = super::durable_tool_metadata::answered_tool_ids(conversation.messages());
 
         let mut matched_rows = HashMap::new();
+        let mut next_order: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(message_order), -1) + 1 FROM messages WHERE session_id = ?",
+        )
+        .bind(session_id)
+        .fetch_one(&mut *tx)
+        .await?;
         for (message, answered) in conversation.messages().iter().zip(&answered) {
             let message_id = message
                 .id
@@ -2411,7 +2647,7 @@ impl SessionStorage {
                     .await?;
             } else {
                 sqlx::query(
-                    "INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp, metadata_json) VALUES (?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp, metadata_json, message_order) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 )
                 .bind(message_id)
                 .bind(session_id)
@@ -2421,8 +2657,10 @@ impl SessionStorage {
                 .bind(serde_json::to_string(
                     &super::durable_tool_metadata::metadata_for_storage(message, answered),
                 )?)
+                .bind(next_order)
                 .execute(&mut *tx)
                 .await?;
+                next_order += 1;
             }
         }
 
@@ -3031,20 +3269,19 @@ impl SessionStorage {
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
 
         let boundary = sqlx::query_as::<_, (i64, i64)>(
-            "SELECT id, created_timestamp FROM messages WHERE session_id = ? AND message_id = ? ORDER BY created_timestamp, id LIMIT 1",
+            "SELECT id, message_order FROM messages WHERE session_id = ? AND message_id = ? ORDER BY message_order, id LIMIT 1",
         )
         .bind(session_id)
         .bind(message_id)
         .fetch_optional(&mut *tx)
         .await?;
 
-        if let Some((boundary_id, boundary_timestamp)) = boundary {
+        if let Some((boundary_id, boundary_order)) = boundary {
             sqlx::query(
-                "DELETE FROM messages WHERE session_id = ? AND (created_timestamp > ? OR (created_timestamp = ? AND id >= ?))",
+                "DELETE FROM messages WHERE session_id = ? AND (message_order, id) >= (?, ?)",
             )
             .bind(session_id)
-            .bind(boundary_timestamp)
-            .bind(boundary_timestamp)
+            .bind(boundary_order)
             .bind(boundary_id)
             .execute(&mut *tx)
             .await?;
@@ -3134,7 +3371,7 @@ impl SessionStorage {
         let rows = sqlx::query_as::<_, (i64, String)>(
             "SELECT id, content_json FROM messages \
              WHERE session_id = ? \
-             ORDER BY id DESC \
+             ORDER BY message_order DESC, id DESC \
              LIMIT 100",
         )
         .bind(session_id)
@@ -3195,6 +3432,17 @@ mod tests {
 
     const NUM_CONCURRENT_SESSIONS: i32 = 10;
     const GENERATED_SESSION_NAME: &str = "Generated session name";
+
+    async fn remove_message_order_for_old_schema(pool: &Pool<Sqlite>) {
+        sqlx::query("DROP INDEX idx_messages_session_order")
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("ALTER TABLE messages DROP COLUMN message_order")
+            .execute(pool)
+            .await
+            .unwrap();
+    }
 
     #[cfg(unix)]
     #[tokio::test]
@@ -3596,6 +3844,12 @@ mod tests {
         sm.add_message(&session.id, &tool_call()).await.unwrap();
         sm.add_message(&session.id, &tool_call()).await.unwrap();
 
+        sqlx::query("UPDATE messages SET message_order = 2 - message_order WHERE session_id = ?")
+            .bind(&session.id)
+            .execute(sm.storage.pool().await.unwrap())
+            .await
+            .unwrap();
+
         sm.update_tool_request_meta(
             &session.id,
             "call_0",
@@ -3621,7 +3875,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_messages_session_created_index_avoids_disk_sort() {
+    async fn test_messages_session_order_index_avoids_disk_sort() {
         use sqlx::Row;
 
         let temp_dir = TempDir::new().unwrap();
@@ -3641,7 +3895,7 @@ mod tests {
 
         let plan_rows = sqlx::query(
             "EXPLAIN QUERY PLAN \
-             SELECT content_json FROM messages WHERE session_id = ? ORDER BY created_timestamp, id",
+             SELECT content_json FROM messages WHERE session_id = ? ORDER BY message_order, id",
         )
         .bind("nonexistent_session")
         .fetch_all(pool)
@@ -3654,8 +3908,8 @@ mod tests {
             .join("\n");
 
         assert!(
-            plan_text.contains("idx_messages_session_created"),
-            "loading a session's messages should use idx_messages_session_created, got: {plan_text}"
+            plan_text.contains("idx_messages_session_order"),
+            "loading a session's messages should use idx_messages_session_order, got: {plan_text}"
         );
         assert!(
             !plan_text.contains("TEMP B-TREE"),
@@ -3784,15 +4038,34 @@ mod tests {
         .unwrap();
         set_message_timestamp(&sm, &session.id, "next-prompt", timestamp).await;
 
+        sm.add_message(
+            &session.id,
+            &Message::assistant()
+                .with_text("later message")
+                .with_id("later-message"),
+        )
+        .await
+        .unwrap();
+        set_message_timestamp(&sm, &session.id, "later-message", timestamp).await;
+
+        sqlx::query(
+            "UPDATE messages SET message_order = CASE message_id WHEN 'terminal-history' THEN 20 WHEN 'next-prompt' THEN 10 WHEN 'later-message' THEN 30 ELSE 0 END WHERE session_id = ?",
+        )
+        .bind(&session.id)
+        .execute(sm.storage.pool().await.unwrap())
+        .await
+        .unwrap();
+
         sm.truncate_conversation_from_message(&session.id, "terminal-history")
             .await
             .unwrap();
 
         let reloaded = sm.get_session(&session.id, true).await.unwrap();
         let messages = reloaded.conversation.unwrap().messages().to_vec();
-        assert_eq!(messages.len(), 1);
+        assert_eq!(messages.len(), 2);
         assert_eq!(messages[0].id.as_deref(), Some("assistant"));
         assert_eq!(messages[0].as_concat_text(), "assistant reply");
+        assert_eq!(messages[1].id.as_deref(), Some("next-prompt"));
     }
 
     #[tokio::test]
@@ -4735,6 +5008,7 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+        remove_message_order_for_old_schema(&pool).await;
         sqlx::query("UPDATE schema_version SET version = 17")
             .execute(&pool)
             .await
@@ -5440,6 +5714,7 @@ mod tests {
 
         SessionStorage::create_schema(&pool).await.unwrap();
 
+        remove_message_order_for_old_schema(&pool).await;
         // Demote the schema back to v8 to simulate a database
         // that has never seen migration 9.
         sqlx::query("UPDATE schema_version SET version = 8")
@@ -5511,6 +5786,7 @@ mod tests {
             .await
             .unwrap();
         }
+        remove_message_order_for_old_schema(&bootstrap).await;
         sqlx::query("UPDATE schema_version SET version = 16")
             .execute(&bootstrap)
             .await
@@ -5643,6 +5919,7 @@ mod tests {
             .await
             .unwrap();
         }
+        remove_message_order_for_old_schema(&pool).await;
         sqlx::query("UPDATE schema_version SET version = 13")
             .execute(&pool)
             .await
@@ -6183,6 +6460,13 @@ mod tests {
         sm.add_message(&session_id, &advertised_request("current", "pending"))
             .await
             .unwrap();
+        sqlx::query(
+            "UPDATE messages SET created_timestamp = created_timestamp + 1000 WHERE session_id = ? AND message_id = 'archived-output'",
+        )
+        .bind(&session_id)
+        .execute(pool)
+        .await
+        .unwrap();
         sm.add_message(&session_id, &advertised_response("current"))
             .await
             .unwrap();
@@ -6266,3 +6550,6 @@ mod tests {
         assert_eq!(advertised_tools_bytes(&stored[3]), 0);
     }
 }
+
+#[cfg(test)]
+mod stored_context_tests;
