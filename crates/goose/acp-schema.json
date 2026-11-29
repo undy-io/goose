@@ -1299,6 +1299,85 @@
       "x-side": "agent",
       "x-method": "_goose/unstable/session/steer"
     },
+    "SessionControlStatusRequest_unstable": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "x-side": "agent",
+      "x-method": "_goose/unstable/session/control/status"
+    },
+    "SessionControlResponse_unstable": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "phase": {
+          "$ref": "#/$defs/SessionControlPhase"
+        },
+        "activeRunId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "heldInput": {
+          "type": "boolean"
+        },
+        "detail": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "sessionId",
+        "phase",
+        "heldInput"
+      ],
+      "x-side": "agent"
+    },
+    "SessionControlPhase": {
+      "type": "string",
+      "enum": [
+        "running",
+        "pausing",
+        "paused"
+      ]
+    },
+    "SessionControlPauseRequest_unstable": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "x-side": "agent",
+      "x-method": "_goose/unstable/session/control/pause"
+    },
+    "SessionControlResumeRequest_unstable": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "x-side": "agent",
+      "x-method": "_goose/unstable/session/control/resume"
+    },
     "LiveVoiceAvailabilityRequest_unstable": {
       "type": "object",
       "properties": {
@@ -7352,6 +7431,33 @@
                 {
                   "allOf": [
                     {
+                      "$ref": "#/$defs/SessionControlStatusRequest_unstable"
+                    }
+                  ],
+                  "description": "Params for _goose/unstable/session/control/status",
+                  "title": "SessionControlStatusRequest_unstable"
+                },
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/$defs/SessionControlPauseRequest_unstable"
+                    }
+                  ],
+                  "description": "Params for _goose/unstable/session/control/pause",
+                  "title": "SessionControlPauseRequest_unstable"
+                },
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/$defs/SessionControlResumeRequest_unstable"
+                    }
+                  ],
+                  "description": "Params for _goose/unstable/session/control/resume",
+                  "title": "SessionControlResumeRequest_unstable"
+                },
+                {
+                  "allOf": [
+                    {
                       "$ref": "#/$defs/LiveVoiceAvailabilityRequest_unstable"
                     }
                   ],
@@ -8340,6 +8446,14 @@
                         }
                       ],
                       "title": "SteerSessionResponse_unstable"
+                    },
+                    {
+                      "allOf": [
+                        {
+                          "$ref": "#/$defs/SessionControlResponse_unstable"
+                        }
+                      ],
+                      "title": "SessionControlResponse_unstable"
                     },
                     {
                       "allOf": [

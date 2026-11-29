@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -37,6 +38,7 @@ pub enum SubagentUpdate {
         tool_call_id: String,
         notification: ServerNotification,
     },
+    IncompleteSettlement,
     Finished(SubagentOutcome),
 }
 
@@ -136,14 +138,20 @@ fn tracked_updates(
         let subagent_session_id = subagent_session_id.clone();
         async move {
             let mut updates = updates?;
-            let update = updates.next().await.unwrap_or_else(|| {
-                SubagentUpdate::Finished(SubagentOutcome::Failed(ENDED_WITHOUT_OUTCOME.to_string()))
-            });
+            let update = match updates.next().await {
+                Some(update) => update,
+                None => {
+                    updates = Box::pin(stream::once(std::future::ready(SubagentUpdate::Finished(
+                        SubagentOutcome::Failed(ENDED_WITHOUT_OUTCOME.to_string()),
+                    ))));
+                    SubagentUpdate::IncompleteSettlement
+                }
+            };
             let rest = match update {
                 SubagentUpdate::Finished(_) => None,
-                SubagentUpdate::ToParent(_) | SubagentUpdate::ToolNotification { .. } => {
-                    Some(updates)
-                }
+                SubagentUpdate::ToParent(_)
+                | SubagentUpdate::ToolNotification { .. }
+                | SubagentUpdate::IncompleteSettlement => Some(updates),
             };
             Some(((subagent_session_id, update), rest))
         }
@@ -160,6 +168,7 @@ pub struct SubagentOperation<S> {
     runner: Arc<dyn SubagentRunner<S>>,
     running: Mutex<Running>,
     max_concurrency: NonZeroUsize,
+    incomplete_settlement: AtomicBool,
 }
 
 impl<S> SubagentOperation<S> {
@@ -168,6 +177,7 @@ impl<S> SubagentOperation<S> {
             runner,
             running: Mutex::default(),
             max_concurrency: NonZeroUsize::MAX,
+            incomplete_settlement: AtomicBool::new(false),
         }
     }
 
@@ -175,6 +185,61 @@ impl<S> SubagentOperation<S> {
     pub fn with_max_concurrency(mut self, max_concurrency: NonZeroUsize) -> Self {
         self.max_concurrency = max_concurrency;
         self
+    }
+
+    pub fn settlement_incomplete(&self) -> bool {
+        self.incomplete_settlement.load(Ordering::Acquire)
+    }
+
+    /// Delivers existing child work without starting any pending subagents.
+    pub async fn drain_running<E: From<Message>>(
+        &self,
+        session: &S,
+        conversation: &Conversation,
+        emit: &Emitter,
+    ) -> Result<OperationResult<E>> {
+        let remaining = self
+            .pending_subagents(session, conversation)
+            .len()
+            .saturating_sub(1);
+        self.drain_updates(&mut *self.running.lock().await, remaining, emit)
+            .await
+    }
+
+    async fn drain_updates<E: From<Message>>(
+        &self,
+        running: &mut Running,
+        remaining: usize,
+        emit: &Emitter,
+    ) -> Result<OperationResult<E>> {
+        while let Some((subagent_session_id, update)) = running.subagent_runs.next().await {
+            let outcome = match update {
+                SubagentUpdate::ToParent(message) => {
+                    emit.message(message);
+                    continue;
+                }
+                SubagentUpdate::ToolNotification {
+                    tool_call_id,
+                    notification,
+                } => {
+                    emit.emit(crate::events::AgentEvent::McpNotification((
+                        tool_call_id,
+                        notification,
+                    )));
+                    continue;
+                }
+                SubagentUpdate::IncompleteSettlement => {
+                    self.incomplete_settlement.store(true, Ordering::Release);
+                    continue;
+                }
+                SubagentUpdate::Finished(outcome) => outcome,
+            };
+            running.subagent_session_ids.remove(&subagent_session_id);
+            if let Some(effect) = self.deliver(&subagent_session_id, &outcome, remaining, emit) {
+                return applied([effect]);
+            }
+        }
+        not_applicable()
     }
 
     fn pending_subagents(&self, session: &S, conversation: &Conversation) -> Vec<String> {
@@ -234,6 +299,9 @@ where
                     return Some((subagent_session_id, outcome))
                 }
                 (_, SubagentUpdate::ToParent(_) | SubagentUpdate::ToolNotification { .. }) => {}
+                (_, SubagentUpdate::IncompleteSettlement) => {
+                    self.incomplete_settlement.store(true, Ordering::Release);
+                }
             }
         });
         for (subagent_session_id, outcome) in finished {
@@ -285,29 +353,6 @@ where
                 .push(tracked_updates(subagent_session_id.clone(), updates));
         }
 
-        while let Some((subagent_session_id, update)) = running.subagent_runs.next().await {
-            let outcome = match update {
-                SubagentUpdate::ToParent(message) => {
-                    emit.message(message);
-                    continue;
-                }
-                SubagentUpdate::ToolNotification {
-                    tool_call_id,
-                    notification,
-                } => {
-                    emit.emit(crate::events::AgentEvent::McpNotification((
-                        tool_call_id,
-                        notification,
-                    )));
-                    continue;
-                }
-                SubagentUpdate::Finished(outcome) => outcome,
-            };
-            running.subagent_session_ids.remove(&subagent_session_id);
-            if let Some(effect) = self.deliver(&subagent_session_id, &outcome, remaining, emit) {
-                return applied([effect]);
-            }
-        }
-        not_applicable()
+        self.drain_updates(&mut running, remaining, emit).await
     }
 }

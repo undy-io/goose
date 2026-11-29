@@ -241,6 +241,45 @@ pub struct SteerSessionResponse {
     pub message_id: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, JsonRpcRequest)]
+#[request(method = "_goose/unstable/session/control/status", response = SessionControlResponse)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionControlStatusRequest {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, JsonRpcRequest)]
+#[request(method = "_goose/unstable/session/control/pause", response = SessionControlResponse)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionControlPauseRequest {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, JsonRpcRequest)]
+#[request(method = "_goose/unstable/session/control/resume", response = SessionControlResponse)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionControlResumeRequest {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionControlPhase {
+    Running,
+    Pausing,
+    Paused,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, JsonRpcResponse)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionControlResponse {
+    pub session_id: String,
+    pub phase: SessionControlPhase,
+    pub active_run_id: Option<String>,
+    pub held_input: bool,
+    pub detail: Option<String>,
+}
+
 /// Ask whether a new or existing chat can enter direct Live voice.
 #[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema, JsonRpcRequest)]
 #[request(

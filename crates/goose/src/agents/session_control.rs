@@ -1,0 +1,500 @@
+use std::sync::{Arc, Mutex};
+
+use anyhow::{anyhow, Result};
+use goose_sdk_types::custom_requests::{SessionControlPhase, SessionControlResponse};
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Default)]
+struct State {
+    retired: bool,
+    pause_requested: bool,
+    held_input: bool,
+    executing: bool,
+    boundary: bool,
+    admitted: usize,
+    incomplete: Option<String>,
+}
+
+impl State {
+    fn is_busy(&self) -> bool {
+        self.pause_requested
+            || self.held_input
+            || self.executing
+            || self.admitted != 0
+            || self.incomplete.is_some()
+    }
+}
+
+pub(crate) struct SessionControl {
+    state: Mutex<State>,
+    wake: Notify,
+}
+
+impl Default for SessionControl {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(State {
+                boundary: true,
+                ..State::default()
+            }),
+            wake: Notify::new(),
+        }
+    }
+}
+
+impl SessionControl {
+    pub(crate) fn snapshot(
+        &self,
+        session_id: &str,
+        active_run_id: Option<String>,
+    ) -> SessionControlResponse {
+        let state = self.state.lock().expect("session control poisoned");
+        let phase = if state.incomplete.is_some() {
+            SessionControlPhase::Pausing
+        } else if !state.pause_requested {
+            SessionControlPhase::Running
+        } else if state.boundary && state.admitted == 0 {
+            SessionControlPhase::Paused
+        } else {
+            SessionControlPhase::Pausing
+        };
+        SessionControlResponse {
+            session_id: session_id.into(),
+            phase,
+            active_run_id,
+            held_input: state.held_input,
+            detail: state.incomplete.clone(),
+        }
+    }
+
+    pub(crate) fn request_pause(&self, live_active: impl FnOnce() -> bool) -> Result<()> {
+        let mut state = self.state.lock().expect("session control poisoned");
+        if live_active() {
+            return Err(anyhow!("cannot pause an active live voice interaction"));
+        }
+        state.pause_requested = true;
+        Ok(())
+    }
+
+    pub(crate) fn resume(&self) -> Result<()> {
+        let mut state = self.state.lock().expect("session control poisoned");
+        Self::healthy(&state)?;
+        state.pause_requested = false;
+        drop(state);
+        self.wake.notify_waiters();
+        Ok(())
+    }
+
+    pub(crate) fn with_running<T>(&self, action: impl FnOnce() -> T) -> Result<T> {
+        let state = self.state.lock().expect("session control poisoned");
+        Self::healthy(&state)?;
+        if state.pause_requested {
+            return Err(anyhow!("session is paused"));
+        }
+        Ok(action())
+    }
+
+    pub(crate) fn is_pause_requested(&self) -> bool {
+        self.state
+            .lock()
+            .expect("session control poisoned")
+            .pause_requested
+    }
+
+    pub(crate) fn begin_settlement(&self, cancel: impl FnOnce()) {
+        let mut state = self.state.lock().expect("session control poisoned");
+        if state.executing {
+            state.boundary = false;
+        }
+        cancel();
+    }
+
+    pub(crate) fn is_busy(&self) -> bool {
+        self.state
+            .lock()
+            .expect("session control poisoned")
+            .is_busy()
+    }
+
+    pub(crate) fn retire_if_idle(&self, externally_busy: impl FnOnce() -> bool) -> bool {
+        let mut state = self.state.lock().expect("session control poisoned");
+        if state.is_busy() || externally_busy() {
+            return false;
+        }
+        state.retired = true;
+        true
+    }
+
+    pub(crate) fn mark_incomplete(&self, detail: &str) {
+        let mut state = self.state.lock().expect("session control poisoned");
+        state.incomplete.get_or_insert_with(|| detail.into());
+        drop(state);
+        self.wake.notify_waiters();
+    }
+
+    fn healthy(state: &State) -> Result<()> {
+        if state.retired {
+            return Err(anyhow!("session released; retry the operation"));
+        }
+        if let Some(detail) = &state.incomplete {
+            return Err(anyhow!(
+                "session settlement incomplete: {detail}; replace the harness before resuming"
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn try_admit(self: &Arc<Self>) -> Result<AdmittedWork> {
+        let mut state = self.state.lock().expect("session control poisoned");
+        Self::healthy(&state)?;
+        if state.pause_requested {
+            return Err(anyhow!("session is paused"));
+        }
+        state.admitted += 1;
+        Ok(AdmittedWork(Some(self.clone())))
+    }
+
+    // Tracks settlement of a child already admitted by the current scheduling pass.
+    pub(crate) fn track_settlement(self: &Arc<Self>) -> AdmittedWork {
+        self.state
+            .lock()
+            .expect("session control poisoned")
+            .admitted += 1;
+        AdmittedWork(Some(self.clone()))
+    }
+
+    pub(crate) async fn admit(
+        self: &Arc<Self>,
+        cancel: &CancellationToken,
+        held_input: bool,
+    ) -> Result<Option<AdmittedWork>> {
+        let mut held = HeldInput {
+            control: self,
+            active: false,
+        };
+        loop {
+            let notified = self.wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut state = self.state.lock().expect("session control poisoned");
+                Self::healthy(&state)?;
+                if cancel.is_cancelled() {
+                    return Ok(None);
+                }
+                if !state.pause_requested {
+                    state.admitted += 1;
+                    return Ok(Some(AdmittedWork(Some(self.clone()))));
+                }
+                if held_input {
+                    state.held_input = true;
+                    held.active = true;
+                }
+            }
+            tokio::select! { _ = cancel.cancelled() => return Ok(None), _ = notified => {} }
+        }
+    }
+
+    pub(crate) fn begin_execution(self: &Arc<Self>) -> ExecutionGuard {
+        let mut state = self.state.lock().expect("session control poisoned");
+        assert!(!state.executing, "session already has an execution owner");
+        state.executing = true;
+        state.boundary = false;
+        ExecutionGuard(Some(self.clone()))
+    }
+
+    pub(crate) fn retain_on_forget(&self, native_active: impl FnOnce() -> bool) -> bool {
+        let mut state = self.state.lock().expect("session control poisoned");
+        if state.executing || state.admitted != 0 {
+            state
+                .incomplete
+                .get_or_insert_with(|| "native session released before execution settled".into());
+        }
+        let retain = state.pause_requested
+            || state.held_input
+            || state.incomplete.is_some()
+            || native_active();
+        if !retain {
+            state.retired = true;
+        }
+        drop(state);
+        self.wake.notify_waiters();
+        retain
+    }
+}
+
+struct HeldInput<'a> {
+    control: &'a SessionControl,
+    active: bool,
+}
+impl Drop for HeldInput<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.control
+                .state
+                .lock()
+                .expect("session control poisoned")
+                .held_input = false;
+        }
+    }
+}
+
+pub(crate) struct AdmittedWork(Option<Arc<SessionControl>>);
+impl AdmittedWork {
+    pub(crate) fn check<T>(&mut self, result: Result<T>) -> Result<T> {
+        if result.is_err() {
+            self.0
+                .take()
+                .unwrap()
+                .state
+                .lock()
+                .expect("session control poisoned")
+                .admitted -= 1;
+        }
+        result
+    }
+    pub(crate) fn complete(mut self) {
+        self.0
+            .take()
+            .unwrap()
+            .state
+            .lock()
+            .expect("session control poisoned")
+            .admitted -= 1;
+    }
+}
+impl Drop for AdmittedWork {
+    fn drop(&mut self) {
+        if let Some(control) = self.0.take() {
+            let mut state = control.state.lock().expect("session control poisoned");
+            state.admitted -= 1;
+            state
+                .incomplete
+                .get_or_insert_with(|| "admitted work dropped before settlement".into());
+            drop(state);
+            control.wake.notify_waiters();
+        }
+    }
+}
+
+pub(crate) struct ExecutionGuard(Option<Arc<SessionControl>>);
+impl ExecutionGuard {
+    pub(crate) fn control(&self) -> &Arc<SessionControl> {
+        self.0.as_ref().unwrap()
+    }
+    pub(crate) fn try_step(&self) -> Result<Option<AdmittedWork>> {
+        let control = self.control();
+        let mut state = control.state.lock().expect("session control poisoned");
+        SessionControl::healthy(&state)?;
+        if state.pause_requested {
+            // The caller must drain owned outcomes before declaring a boundary.
+            return Ok(None);
+        }
+        state.boundary = false;
+        state.admitted += 1;
+        Ok(Some(AdmittedWork(Some(control.clone()))))
+    }
+    pub(crate) fn boundary(&self, cancel: &CancellationToken) {
+        let control = self.0.as_ref().unwrap();
+        let mut state = control.state.lock().expect("session control poisoned");
+        state.boundary = !cancel.is_cancelled();
+    }
+    pub(crate) fn unsettled(&self) {
+        self.0
+            .as_ref()
+            .unwrap()
+            .state
+            .lock()
+            .expect("session control poisoned")
+            .boundary = false;
+    }
+    pub(crate) fn complete(mut self) {
+        let control = self.0.take().unwrap();
+        let mut state = control.state.lock().expect("session control poisoned");
+        state.executing = false;
+        state.boundary = true;
+    }
+}
+impl Drop for ExecutionGuard {
+    fn drop(&mut self) {
+        if let Some(control) = self.0.take() {
+            let mut state = control.state.lock().expect("session control poisoned");
+            state.executing = false;
+            state.boundary = false;
+            state
+                .incomplete
+                .get_or_insert_with(|| "execution dropped before settlement".into());
+            drop(state);
+            control.wake.notify_waiters();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retirement_and_admission_have_one_commitment_order() {
+        let runtime = SessionRuntime::new(1);
+        runtime.touch("session");
+        let control = runtime.control("session").unwrap();
+        let work = control.try_admit().unwrap();
+        assert!(!control.retire_if_idle(|| false));
+        work.complete();
+
+        let (entered, entry) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let control = &control;
+            let retiring = scope.spawn(move || {
+                control.retire_if_idle(|| {
+                    entered.send(()).unwrap();
+                    released
+                        .recv_timeout(std::time::Duration::from_secs(10))
+                        .unwrap();
+                    false
+                })
+            });
+            entry
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            let admission = scope.spawn(move || {
+                release.send(()).unwrap();
+                control.try_admit()
+            });
+            assert!(retiring.join().unwrap());
+            assert!(admission.join().unwrap().is_err());
+        });
+        assert!(control.resume().is_err());
+        assert!(control
+            .with_running(|| panic!("retired action ran"))
+            .is_err());
+    }
+
+    #[test]
+    fn management_pause_survives_concurrent_native_forget_and_reopen() {
+        let runtime = super::super::session_runtime::SessionRuntime::new(1);
+        runtime.touch("session");
+        let (entered, entry) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let runtime = &runtime;
+            let pause = scope.spawn(move || {
+                runtime.with_owned_control("session", |control| {
+                    entered.send(()).unwrap();
+                    released
+                        .recv_timeout(std::time::Duration::from_secs(10))
+                        .unwrap();
+                    control.request_pause(|| false)?;
+                    Ok(control.snapshot("session", None))
+                })
+            });
+            entry
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            let close = scope.spawn(move || {
+                release.send(()).unwrap();
+                runtime.forget("session");
+                runtime.touch("session");
+            });
+            assert_eq!(
+                pause.join().unwrap().unwrap().phase,
+                SessionControlPhase::Paused
+            );
+            close.join().unwrap();
+        });
+        let state = runtime
+            .with_owned_control("session", |control| Ok(control.snapshot("session", None)))
+            .unwrap();
+        assert_eq!(state.phase, SessionControlPhase::Paused);
+    }
+    use crate::agents::SessionRuntime;
+
+    #[test]
+    fn pause_requires_explicit_boundary_and_all_admitted_work() {
+        let control = Arc::new(SessionControl::default());
+        let execution = control.begin_execution();
+        let work = execution.try_step().unwrap().unwrap();
+        control.request_pause(|| false).unwrap();
+        assert!(execution.try_step().unwrap().is_none());
+        assert_eq!(
+            control.snapshot("session", None).phase,
+            SessionControlPhase::Pausing
+        );
+        execution.boundary(&CancellationToken::new());
+        assert_eq!(
+            control.snapshot("session", None).phase,
+            SessionControlPhase::Pausing
+        );
+        work.complete();
+        assert_eq!(
+            control.snapshot("session", None).phase,
+            SessionControlPhase::Paused
+        );
+        let cancel = CancellationToken::new();
+        control.begin_settlement(|| cancel.cancel());
+        execution.boundary(&cancel);
+        assert_eq!(
+            control.snapshot("session", None).phase,
+            SessionControlPhase::Pausing
+        );
+        execution.complete();
+        assert_eq!(
+            control.snapshot("session", None).phase,
+            SessionControlPhase::Paused
+        );
+        control.request_pause(|| false).unwrap();
+        control.resume().unwrap();
+        control.resume().unwrap();
+        assert_eq!(
+            control.snapshot("session", None).phase,
+            SessionControlPhase::Running
+        );
+    }
+
+    #[tokio::test]
+    async fn cancellation_before_admission_does_not_block_resume() {
+        let control = Arc::new(SessionControl::default());
+        control.request_pause(|| false).unwrap();
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert!(control.admit(&cancelled, true).await.unwrap().is_none());
+        assert!(!control.snapshot("session", None).held_input);
+        control.resume().unwrap();
+        control.try_admit().unwrap().complete();
+    }
+
+    #[test]
+    fn incomplete_settlement_survives_forget_and_reopening() {
+        let runtime = SessionRuntime::new(1);
+        assert!(runtime.control("missing").is_none());
+        let control = runtime.ensure_control("session");
+        let execution = control.begin_execution();
+        runtime.forget("session");
+        execution.complete();
+        runtime.touch("session");
+        let reopened = runtime.control("session").unwrap();
+        assert!(Arc::ptr_eq(&control, &reopened));
+        reopened.request_pause(|| false).unwrap();
+        assert_eq!(
+            reopened.snapshot("session", None).phase,
+            SessionControlPhase::Pausing
+        );
+        assert!(reopened.snapshot("session", None).detail.is_some());
+        assert!(reopened.resume().is_err());
+    }
+
+    #[test]
+    fn dropped_work_blocks_execution_without_a_prior_pause() {
+        let control = Arc::new(SessionControl::default());
+        drop(control.try_admit().unwrap());
+        assert_eq!(
+            control.snapshot("session", None).phase,
+            SessionControlPhase::Pausing
+        );
+        assert!(control.try_admit().is_err());
+        assert!(control.resume().is_err());
+    }
+}

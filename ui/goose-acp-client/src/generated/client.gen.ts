@@ -173,6 +173,10 @@ import type {
   ScanRecipeRequest_unstable,
   ScanRecipeResponse_unstable,
   ScheduleRecipeRequest_unstable,
+  SessionControlPauseRequest_unstable,
+  SessionControlResponse_unstable,
+  SessionControlResumeRequest_unstable,
+  SessionControlStatusRequest_unstable,
   SetConfigExtensionEnabledRequest_unstable,
   SetRecipeSlashCommandRequest_unstable,
   SetSessionSystemPromptRequest_unstable,
@@ -263,6 +267,7 @@ import {
   zRunScheduleNowResponse_unstable,
   zSaveRecipeResponse_unstable,
   zScanRecipeResponse_unstable,
+  zSessionControlResponse_unstable,
   zSetToolPermissionsResponse_unstable,
   zSteerSessionResponse_unstable,
   zUpdateScheduleResponse_unstable,
@@ -389,6 +394,42 @@ export class GooseExtClient {
     return zSteerSessionResponse_unstable.parse(
       raw,
     ) as SteerSessionResponse_unstable;
+  }
+
+  async sessionControlStatus_unstable(
+    params: SessionControlStatusRequest_unstable,
+  ): Promise<SessionControlResponse_unstable> {
+    const raw = await this.conn.request(
+      "_goose/unstable/session/control/status",
+      params,
+    );
+    return zSessionControlResponse_unstable.parse(
+      raw,
+    ) as SessionControlResponse_unstable;
+  }
+
+  async sessionControlPause_unstable(
+    params: SessionControlPauseRequest_unstable,
+  ): Promise<SessionControlResponse_unstable> {
+    const raw = await this.conn.request(
+      "_goose/unstable/session/control/pause",
+      params,
+    );
+    return zSessionControlResponse_unstable.parse(
+      raw,
+    ) as SessionControlResponse_unstable;
+  }
+
+  async sessionControlResume_unstable(
+    params: SessionControlResumeRequest_unstable,
+  ): Promise<SessionControlResponse_unstable> {
+    const raw = await this.conn.request(
+      "_goose/unstable/session/control/resume",
+      params,
+    );
+    return zSessionControlResponse_unstable.parse(
+      raw,
+    ) as SessionControlResponse_unstable;
   }
 
   async sessionLiveVoiceAvailability_unstable(

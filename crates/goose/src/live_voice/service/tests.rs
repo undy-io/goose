@@ -62,6 +62,140 @@ fn service() -> LiveVoiceService {
     LiveVoiceService::for_test(provider, Arc::new(ActiveRunRegistry::default()))
 }
 
+#[test]
+fn pause_and_native_voice_reservation_are_mutually_exclusive() {
+    use crate::agents::session_control::SessionControl;
+    use std::sync::Barrier;
+
+    let (provider, _starts) = provider_channel();
+    let runs = Arc::new(ActiveRunRegistry::default());
+    let service = LiveVoiceService::for_test(provider, runs.clone());
+    let control = SessionControl::default();
+    let barrier = Barrier::new(2);
+    let (reservation, paused) = std::thread::scope(|scope| {
+        let pauser = scope.spawn(|| {
+            barrier.wait();
+            control.request_pause(|| runs.live_active("voice-race"))
+        });
+        barrier.wait();
+        let reservation =
+            control.with_running(|| service.reserve_interaction("voice-race", GooseMode::Auto));
+        (reservation, pauser.join().unwrap())
+    });
+    assert_ne!(reservation.is_ok(), paused.is_ok());
+    if let Ok(reservation) = reservation {
+        drop(reservation.unwrap());
+    }
+    control
+        .request_pause(|| runs.live_active("voice-race"))
+        .unwrap();
+    assert!(control
+        .with_running(|| { service.reserve_interaction("voice-race", GooseMode::Auto) })
+        .is_err());
+    control.resume().unwrap();
+    let reservation = control
+        .with_running(|| service.reserve_interaction("voice-race", GooseMode::Auto))
+        .unwrap()
+        .unwrap();
+    assert!(control
+        .request_pause(|| runs.live_active("voice-race"))
+        .is_err());
+    drop(reservation);
+}
+
+fn control_services() -> Arc<crate::agents::StateMachineServices> {
+    use crate::agents::{GoosePlatform, StateMachineServices, StateMachineServicesConfig};
+    use crate::config::permission::PermissionManager;
+
+    StateMachineServices::with_config(StateMachineServicesConfig::new(
+        session_manager(),
+        PermissionManager::instance(),
+        None,
+        true,
+        GoosePlatform::GooseDesktop,
+    ))
+}
+
+fn control_attachment() -> crate::agents::Attachment {
+    crate::agents::Attachment {
+        client: crate::agents::extension_manager::ClientContext::new(
+            &crate::agents::GoosePlatform::GooseDesktop,
+            None,
+        ),
+        session_names: None,
+    }
+}
+
+#[tokio::test]
+async fn released_control_cannot_admit_or_reserve_native_voice_after_reopen() {
+    let services = control_services();
+    services
+        .attach_session("reopened", 1, control_attachment())
+        .await;
+    let old = services.runtime.control("reopened").unwrap();
+    services.release_session("reopened").await;
+    services
+        .attach_session("reopened", 2, control_attachment())
+        .await;
+    services.control_pause("reopened").unwrap();
+    assert!(old.admit(&CancellationToken::new(), false).await.is_err());
+    assert!(old.resume().is_err());
+    let (provider, _starts) = provider_channel();
+    let voice = LiveVoiceService::for_test(provider, services.runtime.runs.clone());
+    let contacted = std::cell::Cell::new(false);
+    assert!(old
+        .with_running(|| {
+            contacted.set(true);
+            voice.reserve_interaction("reopened", GooseMode::Auto)
+        })
+        .is_err());
+    assert!(
+        !contacted.get(),
+        "stale control cannot call native reservation"
+    );
+
+    services.control_resume("reopened").unwrap();
+    let current = services.runtime.control("reopened").unwrap();
+    let reservation = current
+        .with_running(|| voice.reserve_interaction("reopened", GooseMode::Auto))
+        .unwrap()
+        .unwrap();
+    assert!(services.control_pause("reopened").is_err());
+    drop(reservation);
+    services.control_pause("reopened").unwrap();
+}
+
+#[tokio::test]
+async fn native_voice_reservation_winning_forget_retains_control_authority() {
+    let services = control_services();
+    services
+        .attach_session("live", 1, control_attachment())
+        .await;
+    let control = services.runtime.control("live").unwrap();
+    let (provider, _starts) = provider_channel();
+    let voice = LiveVoiceService::for_test(provider, services.runtime.runs.clone());
+    let reservation = control
+        .with_running(|| voice.reserve_interaction("live", GooseMode::Auto))
+        .unwrap()
+        .unwrap();
+
+    services.release_session("live").await;
+
+    assert!(services.control_status("live").is_ok());
+    assert!(services.control_pause("live").is_err());
+    services
+        .attach_session("live", 2, control_attachment())
+        .await;
+    drop(reservation);
+    services.control_pause("live").unwrap();
+    assert!(control.with_running(|| ()).is_err());
+    control.resume().unwrap();
+    assert_eq!(
+        services.control_status("live").unwrap().phase,
+        goose_sdk_types::custom_requests::SessionControlPhase::Running
+    );
+}
+
 async fn live_session(
     conversation: impl IntoIterator<Item = Message>,
 ) -> (Arc<SessionManager>, String) {

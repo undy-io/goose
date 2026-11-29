@@ -100,6 +100,7 @@ async fn interrupted_inference_saves_streamed_output_then_answers_its_request() 
             &Default::default(),
             &pipeline.session_id,
             &emit,
+            None,
         )
         .instrument(turn_span),
     )

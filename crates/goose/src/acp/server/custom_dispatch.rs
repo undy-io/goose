@@ -134,6 +134,30 @@ impl AcpConnection {
         self.on_steer_session(req).await
     }
 
+    #[custom_method(SessionControlStatusRequest)]
+    async fn dispatch_session_control_status(
+        &self,
+        req: SessionControlStatusRequest,
+    ) -> Result<SessionControlResponse, agent_client_protocol::Error> {
+        self.on_session_control_status(req)
+    }
+
+    #[custom_method(SessionControlPauseRequest)]
+    async fn dispatch_session_control_pause(
+        &self,
+        req: SessionControlPauseRequest,
+    ) -> Result<SessionControlResponse, agent_client_protocol::Error> {
+        self.on_session_control_pause(req)
+    }
+
+    #[custom_method(SessionControlResumeRequest)]
+    async fn dispatch_session_control_resume(
+        &self,
+        req: SessionControlResumeRequest,
+    ) -> Result<SessionControlResponse, agent_client_protocol::Error> {
+        self.on_session_control_resume(req)
+    }
+
     #[custom_method(LiveVoiceAvailabilityRequest)]
     async fn dispatch_live_voice_availability(
         &self,

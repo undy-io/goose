@@ -178,7 +178,7 @@ async fn stream_messages(
 }
 
 #[tokio::test]
-async fn state_machine_confirmation_through_agent_resumes_tool_call() -> Result<()> {
+async fn state_machine_confirmation_keeps_its_tool_snapshot() -> Result<()> {
     let (hooks, _hook_dir, hook_log_path) = hook_log(&["PreToolUse"], 0)?;
     let (services, api, session_id, calculator, temp_dir) = agent_with_calculator(hooks).await?;
 
@@ -285,27 +285,6 @@ async fn state_machine_confirmation_through_agent_resumes_tool_call() -> Result<
         .await
         .is_err());
 
-    loop {
-        tokio::select! {
-            event = stream.next() => {
-                let event = event.expect("resumed turn should still be active")?;
-                if let AgentEvent::Message(message) = event {
-                    messages.push(message);
-                }
-            }
-            _ = async {
-                while calculator.contexts().is_empty() {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            } => break,
-        }
-    }
-    assert_eq!(calculator.total(), 0);
-    drop(stream);
-    let stream = services
-        .resume_turn(session_config.clone(), CancellationToken::new())
-        .await?
-        .expect("persisted confirmation response should resume the state-machine turn");
     messages.extend(stream_messages(stream).await?);
 
     let hook_log = std::fs::read_to_string(&hook_log_path)?;
@@ -327,7 +306,7 @@ async fn state_machine_confirmation_through_agent_resumes_tool_call() -> Result<
             replacement.total(),
             replacement.contexts().len(),
         ),
-        (1, 2, 0, 0),
+        (1, 1, 0, 0),
     );
     assert!(calculator
         .contexts()
@@ -338,7 +317,7 @@ async fn state_machine_confirmation_through_agent_resumes_tool_call() -> Result<
         api.calls()
             .iter()
             .all(|call| call.session_id() == Some(session_config.id.as_str())),
-        "initial and resumed provider requests must retain the session context"
+        "provider requests must retain the session context"
     );
 
     assert!(services
@@ -449,6 +428,78 @@ async fn stop_at_a_confirmation_interrupts_the_waiting_call() -> Result<()> {
         "Tool call was interrupted before completing"
     );
     assert_eq!(calculator.total(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn returned_finalization_error_preserves_a_pending_confirmation() -> Result<()> {
+    let (services, api, session_id, calculator, _temp_dir) =
+        agent_with_calculator(crate::hooks::HookManager::default()).await?;
+    let pool = services.session_manager.storage().pool().await?;
+    api.on("add once")
+        .calls([("pending-approval", ADD, value(7))]);
+    let cancel = CancellationToken::new();
+    let session_config = SessionConfig {
+        id: session_id.clone(),
+        schedule_id: None,
+        max_turns: Some(2),
+    };
+    let mut stream = services
+        .reply(
+            Message::user().with_text("add once"),
+            session_config.clone(),
+            Some(cancel.clone()),
+        )
+        .await?;
+    let approval = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = stream.next().await {
+            if let AgentEvent::Message(message) = event? {
+                if let Some(id) = confirmation_ids(&[message]).pop() {
+                    return Ok(id);
+                }
+            }
+        }
+        anyhow::bail!("native approval was not emitted")
+    })
+    .await??;
+    sqlx::query(
+        "CREATE TRIGGER reject_finalization BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT, 'test finalization storage failure'); END",
+    )
+    .execute(pool)
+    .await?;
+    cancel.cancel();
+    let failed = tokio::time::timeout(Duration::from_secs(10), stream_messages(stream)).await;
+    sqlx::query("DROP TRIGGER reject_finalization")
+        .execute(pool)
+        .await?;
+    let error = failed?.expect_err("native cancellation finalization must report the write error");
+    assert!(error
+        .to_string()
+        .contains("test finalization storage failure"));
+    services
+        .submit_tool_confirmation(&session_id, &approval, Permission::AllowOnce)
+        .await?;
+    let stored = services
+        .session_manager
+        .get_session(&session_id, true)
+        .await?;
+    assert!(stored.conversation.unwrap().messages().iter().any(|message| {
+        message.content.iter().any(|content| matches!(content,
+            MessageContent::ActionRequired(action)
+                if matches!(&action.data, ActionRequiredData::ToolConfirmationResponse { id, permission }
+                    if id == &approval && permission == &Permission::AllowOnce)
+        ))
+    }));
+    let resumed = services
+        .resume_turn(session_config, cancel)
+        .await?
+        .expect("saved approval resumes its native turn");
+    let settled = tokio::time::timeout(Duration::from_secs(10), stream_messages(resumed)).await??;
+    assert!(settled
+        .iter()
+        .any(|message| message.get_tool_response_ids().contains(&approval.as_str())));
+    assert_eq!(calculator.total(), 0);
+    assert_eq!(api.call_count(), 1);
     Ok(())
 }
 
@@ -1689,5 +1740,149 @@ async fn a_finished_turn_gives_its_place_to_the_session_opened_meanwhile() -> Re
     }
     assert!(services.runtime.is_attached("newer", 1));
     assert!(!services.runtime.is_attached(&session_id, 1));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn paused_parent_persists_its_admitted_delegate_group_before_acknowledging() -> Result<()> {
+    use super::dummy_api::ResponseGate;
+    use anyhow::Context;
+    use futures::TryStreamExt;
+    use goose_sdk_types::custom_requests::SessionControlPhase;
+
+    struct Release(Vec<ResponseGate>, CancellationToken);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.1.cancel();
+            for gate in &self.0 {
+                gate.release();
+            }
+        }
+    }
+    for cancelled in [false, true] {
+        let (services, api, session_id, _temp_dir) = agent_with_dummy_api().await?;
+        let _env = openai_env_for(&api);
+        enable_summon(&services, &session_id).await?;
+        api.on("hand off two").calls([
+            (
+                "first",
+                "delegate",
+                json!({"instructions": "first child task"}),
+            ),
+            (
+                "second",
+                "delegate",
+                json!({"instructions": "second child task"}),
+            ),
+        ]);
+        let first = api.on("first child task").hold_call(
+            crate::agents::final_output_tool::FINAL_OUTPUT_TOOL_NAME,
+            json!({"summary": "settled-one"}),
+        );
+        let second = api.on("second child task").hold_call(
+            crate::agents::final_output_tool::FINAL_OUTPUT_TOOL_NAME,
+            json!({"summary": "settled-two"}),
+        );
+        api.on("settled-one").reply("parent finished");
+        let cancel = CancellationToken::new();
+        let _release = Release(vec![first.clone(), second.clone()], cancel.clone());
+        let reply = tokio::spawn({
+            let services = services.clone();
+            let session_id = session_id.clone();
+            let cancel = cancel.clone();
+            async move {
+                services
+                    .reply(
+                        Message::user().with_text("hand off two"),
+                        SessionConfig {
+                            id: session_id,
+                            schedule_id: None,
+                            max_turns: Some(3),
+                        },
+                        Some(cancel),
+                    )
+                    .await?
+                    .try_collect::<Vec<_>>()
+                    .await
+            }
+        });
+        let (first, second, first_output, second_output) =
+            tokio::time::timeout(Duration::from_secs(15), async {
+                tokio::select! {
+                    _ = first.entered() => (&first, &second, "settled-one", "settled-two"),
+                    _ = second.entered() => (&second, &first, "settled-two", "settled-one"),
+                }
+            })
+            .await
+            .context("first delegate response admission")?;
+        services.control_pause(&session_id)?;
+        first.release();
+        tokio::time::timeout(Duration::from_secs(15), second.entered())
+            .await
+            .context("second delegate response admission")?;
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !parent_texts(&services, &session_id)
+                .await
+                .unwrap()
+                .iter()
+                .any(|text| text.contains(first_output))
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .context("first delegate outcome persistence")?;
+        assert_eq!(
+            services.control_status(&session_id)?.phase,
+            SessionControlPhase::Pausing
+        );
+        if cancelled {
+            cancel.cancel();
+        }
+        second.release();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while services.control_status(&session_id).unwrap().phase != SessionControlPhase::Paused
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .context("delegate group pause acknowledgement")?;
+        let texts = parent_texts(&services, &session_id).await?;
+        for expected in [
+            first_output,
+            if cancelled {
+                "was cancelled before it finished."
+            } else {
+                second_output
+            },
+        ] {
+            assert_eq!(
+                texts
+                    .iter()
+                    .filter(|text| text.starts_with("Subagent ") && text.contains(expected))
+                    .count(),
+                1
+            );
+        }
+        assert_eq!(api.call_count(), 3, "parent inference must wait for resume");
+        if cancelled {
+            tokio::time::timeout(Duration::from_secs(15), reply)
+                .await
+                .context("cancelled parent completion")???;
+            services.control_resume(&session_id)?;
+            assert_eq!(api.call_count(), 3, "idle resume cannot restart inference");
+            continue;
+        }
+        services.control_resume(&session_id)?;
+        tokio::time::timeout(Duration::from_secs(15), reply)
+            .await
+            .context("resumed parent completion")???;
+        assert_eq!(api.call_count(), 4);
+        assert!(parent_texts(&services, &session_id)
+            .await?
+            .iter()
+            .any(|text| text == "parent finished"));
+    }
     Ok(())
 }

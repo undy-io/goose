@@ -56,8 +56,7 @@ async fn http_response(stream: &mut reqwest::Response, id: u64) -> Value {
             if let Some(data) = frame.lines().find_map(|line| line.strip_prefix("data: ")) {
                 let message: Value = serde_json::from_str(data).unwrap();
                 if message["id"] == id {
-                    assert!(message.get("error").is_none(), "{message}");
-                    return message["result"].clone();
+                    return message;
                 }
             }
         }
@@ -66,8 +65,29 @@ async fn http_response(stream: &mut reqwest::Response, id: u64) -> Value {
     }
 }
 
+async fn http_request(
+    request: reqwest::RequestBuilder,
+    stream: &mut reqwest::Response,
+    id: u64,
+    method: &str,
+    params: Value,
+) -> Value {
+    let accepted = request
+        .json(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        accepted.status(),
+        reqwest::StatusCode::ACCEPTED,
+        "{}",
+        accepted.text().await.unwrap(),
+    );
+    http_response(stream, id).await
+}
+
 #[test]
-fn http_steers_the_live_stdio_run_without_taking_its_attachment() {
+fn http_controls_the_live_stdio_run_without_taking_its_attachment() {
     let root = tempfile::tempdir().unwrap();
     std::env::set_var("GOOSE_PATH_ROOT", root.path());
     fixtures::run_test(async {
@@ -86,13 +106,17 @@ fn http_steers_the_live_stdio_run_without_taking_its_attachment() {
                     let release = release.clone();
                     let requests = requests.clone();
                     async move {
-                        let reply = if requests.fetch_add(1, Ordering::SeqCst) == 0 {
+                        let request = requests.fetch_add(1, Ordering::SeqCst);
+                        let reply = if request == 0 {
                             assert!(body.to_string().contains("start work"));
                             entered.notify_one();
                             release.notified().await;
                             include_str!("acp_test_data/openai_steer_first.txt")
                         } else {
                             assert!(body.to_string().contains("steer through HTTP"));
+                            assert!(!body.to_string().contains("must not be queued"));
+                            if request == 2 { entered.notify_one(); }
+                            release.notified().await;
                             include_str!("acp_test_data/openai_steer_second.txt")
                         };
                         ([("content-type", "text/event-stream")], reply)
@@ -121,6 +145,22 @@ fn http_steers_the_live_stdio_run_without_taking_its_attachment() {
                 "GOOSE_MODEL: gpt-4o\nGOOSE_PROVIDER: openai\nGOOSE_DISABLE_SESSION_NAMING: true\nGOOSE_TOOL_PAIR_SUMMARIZATION: false\n",
             )
             .unwrap();
+            #[cfg(unix)]
+            let (hook_dir, hook_release) = {
+                let dir = Paths::plugins_dir().join("held-steer");
+                std::fs::create_dir_all(dir.join("hooks")).unwrap();
+                std::fs::write(dir.join("hooks/hooks.json"), json!({"hooks": {
+                    "UserPromptSubmit": [{"hooks": [{"type": "command",
+                        "command": "exec sh \"$PLUGIN_ROOT/hold.sh\""}]}],
+                }}).to_string()).unwrap();
+                std::fs::write(dir.join("hold.sh"),
+                    "IFS= read -r payload || :\ncase \"$payload\" in *hold-management-steer*)\nexec 3< \"$PLUGIN_ROOT/release\"\n: > \"$PLUGIN_ROOT/entered\"\nread -r ignored <&3 || true\n;; esac\n").unwrap();
+                let fifo = dir.join("release");
+                let path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+                assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+                let release = std::fs::OpenOptions::new().read(true).write(true).open(fifo).unwrap();
+                (dir, release)
+            };
             let server = Arc::new(
                 AcpServer::new(AcpServerFactoryConfig {
                     builtins: AcpBuiltinSelection::default(),
@@ -212,8 +252,62 @@ fn http_steers_the_live_stdio_run_without_taking_its_attachment() {
                 .unwrap();
             assert_eq!(accepted.status(), reqwest::StatusCode::ACCEPTED);
             let steered = http_response(&mut stream, 2).await;
+            assert!(steered.get("error").is_none(), "{steered}");
+            let steered = &steered["result"];
             assert_eq!(steered["runId"], run);
             let message = steered["messageId"].as_str().unwrap();
+            let request = client.post(&endpoint)
+                .header("X-Secret-Key", SECRET)
+                .header("acp-connection-id", &connection)
+                .header("acp-session-id", &session);
+            let params = json!({"sessionId": session});
+            let mut missing_stream = client.get(&endpoint)
+                .header("X-Secret-Key", SECRET)
+                .header("acp-connection-id", &connection)
+                .header("acp-session-id", "not-live")
+                .header("accept", "text/event-stream")
+                .send().await.unwrap().error_for_status().unwrap();
+            let missing = http_request(
+                client.post(&endpoint)
+                    .header("X-Secret-Key", SECRET)
+                    .header("acp-connection-id", &connection)
+                    .header("acp-session-id", "not-live"),
+                &mut missing_stream, 3,
+                "_goose/unstable/session/control/status", json!({"sessionId": "not-live"}),
+            ).await;
+            assert!(missing.get("error").is_some(), "{missing}");
+            drop(missing_stream);
+            let paused = http_request(
+                request.try_clone().unwrap(), &mut stream, 4,
+                "_goose/unstable/session/control/pause", params.clone(),
+            ).await;
+            assert_eq!(paused["result"]["phase"], "pausing", "{paused}");
+            assert_eq!(paused["result"]["activeRunId"], run);
+            let rejected = http_request(
+                request.try_clone().unwrap(), &mut stream, 5,
+                "_goose/unstable/session/steer", json!({
+                    "sessionId": session, "expectedRunId": run,
+                    "prompt": [{"type": "text", "text": "must not be queued"}],
+                }),
+            ).await;
+            assert!(rejected.get("error").is_some(), "{rejected}");
+            release.notify_one();
+            loop {
+                let status = http_request(
+                    request.try_clone().unwrap(), &mut stream, 6,
+                    "_goose/unstable/session/control/status", params.clone(),
+                ).await;
+                assert_eq!(status["result"]["activeRunId"], run, "{status}");
+                if status["result"]["phase"] == "paused" { break; }
+                assert_eq!(status["result"]["phase"], "pausing", "{status}");
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
+            let resumed = http_request(
+                request, &mut stream, 7,
+                "_goose/unstable/session/control/resume", params,
+            ).await;
+            assert_eq!(resumed["result"]["phase"], "running", "{resumed}");
             let closed = client
                 .delete(&endpoint)
                 .header("X-Secret-Key", SECRET)
@@ -245,8 +339,84 @@ fn http_steers_the_live_stdio_run_without_taking_its_attachment() {
             }
             assert!(saw_steer, "stdio did not receive its steer notification");
             assert!(text.contains("saw steer"), "{text}");
+            assert_eq!(requests.load(Ordering::SeqCst), 2);
             send(&mut input, 4, "session/list", json!({})).await;
             response(&mut output, 4).await;
+            #[cfg(unix)]
+            {
+                send(&mut input, 5, "session/prompt", json!({"sessionId": session,
+                    "prompt": [{"type": "text", "text": "start work again"}]})).await;
+                let run = loop {
+                    let update = next(&mut output).await;
+                    if let Some(run) = update["params"]["update"]["_meta"]["goose"]["activeRunId"].as_str() {
+                        break run.to_string();
+                    }
+                    assert_ne!(update["id"], 5, "{update}");
+                };
+                entered.notified().await;
+                let initialized = client.post(&endpoint).header("X-Secret-Key", SECRET)
+                    .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                        "params": {"protocolVersion": 1, "clientCapabilities": {}}}))
+                    .send().await.unwrap().error_for_status().unwrap();
+                let connection = initialized.headers()["acp-connection-id"].clone();
+                assert!(initialized.json::<Value>().await.unwrap().get("error").is_none());
+                let accepted = client.post(&endpoint).header("X-Secret-Key", SECRET)
+                    .header("acp-connection-id", &connection).header("acp-session-id", &session)
+                    .json(&json!({"jsonrpc": "2.0", "id": 2,
+                        "method": "_goose/unstable/session/steer", "params": {
+                            "sessionId": session, "expectedRunId": run,
+                            "prompt": [{"type": "text", "text": "hold-management-steer"}]}}))
+                    .send().await.unwrap();
+                assert_eq!(accepted.status(), reqwest::StatusCode::ACCEPTED);
+                while !hook_dir.join("entered").exists() { tokio::task::yield_now().await; }
+                let status_method = "_goose/unstable/session/control/status";
+                send(&mut input, 6, status_method, json!({"sessionId": session})).await;
+                assert_eq!(response(&mut output, 6).await["activeRunId"], run);
+                let closed = client.delete(&endpoint).header("X-Secret-Key", SECRET)
+                    .header("acp-connection-id", &connection).send().await.unwrap();
+                assert_eq!(closed.status(), reqwest::StatusCode::ACCEPTED);
+                loop {
+                    send(&mut input, 6, status_method, json!({"sessionId": session})).await;
+                    let status = response(&mut output, 6).await;
+                    assert_eq!(status["activeRunId"], run, "{status}");
+                    if !status["detail"].is_null() {
+                        assert_eq!(status["phase"], "pausing");
+                        assert!(status["detail"].as_str().unwrap().contains("dropped"));
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                drop(hook_release);
+                release.notify_one();
+                for id in [5, 7] {
+                    if id == 7 {
+                        send(&mut input, id, "session/prompt", json!({"sessionId": session,
+                            "prompt": [{"type": "text", "text": "unsafe retry"}]})).await;
+                    }
+                    let mut saw_run = id == 5;
+                    let mut cleared = false;
+                    loop {
+                        let update = next(&mut output).await;
+                        if let Some(active) = update["params"]["update"]["_meta"]["goose"].get("activeRunId") {
+                            if active.is_string() { saw_run = true; }
+                            if active.is_null() { assert!(saw_run); cleared = true; }
+                        }
+                        if update["id"] == id {
+                            assert!(update["error"].to_string().contains("settlement incomplete"), "{update}");
+                            assert!(saw_run && cleared, "active run indicator was not cleared");
+                            break;
+                        }
+                    }
+                }
+                send(&mut input, 8, status_method, json!({"sessionId": session})).await;
+                let status = response(&mut output, 8).await;
+                assert_eq!(status["phase"], "pausing");
+                assert!(status.get("activeRunId").unwrap().is_null());
+                assert_eq!(requests.load(Ordering::SeqCst), 3);
+                let history = goose::session::SessionManager::new(Paths::data_dir())
+                    .get_session(&session, true).await.unwrap().conversation.unwrap();
+                assert!(!history.messages().iter().any(|message| message.as_concat_text() == "unsafe retry"));
+            }
             input.shutdown().await.unwrap();
             owner.await.unwrap().unwrap();
             provider.abort();

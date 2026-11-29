@@ -21,6 +21,7 @@ mod prompt_skill_lifecycle;
 mod provider_lifecycle;
 mod recipe_scheduling_lifecycle;
 mod reconstruction_isolation_lifecycle;
+mod session_control;
 mod steering_lifecycle;
 mod tool_lifecycle;
 
@@ -72,6 +73,7 @@ async fn capture_state_machine_trace_fields(
         &Default::default(),
         &pipeline.session_id,
         &emit,
+        None,
     )
     .instrument(span)
     .await?;

@@ -183,6 +183,14 @@ impl ActiveRunRegistry {
             .expect("active run lock poisoned")
             .contains_key(session_id)
     }
+
+    pub(crate) fn live_active(&self, session_id: &str) -> bool {
+        self.runs_by_session
+            .lock()
+            .expect("active run lock poisoned")
+            .get(session_id)
+            .is_some_and(|state| state.live_active)
+    }
 }
 
 #[cfg(test)]

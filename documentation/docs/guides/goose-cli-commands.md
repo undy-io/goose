@@ -693,7 +693,51 @@ Both connections share native sessions and running operations. Ordinary ACP
 methods retain their attachment semantics. Stdio completion ends the process;
 an external disconnect leaves stdio running. A serving failure exits nonzero
 without waiting for open input or HTTP peers, and makes no graceful-drainage
-guarantee. This transport adds no pause, editing or compaction operations.
+guarantee.
+
+The fork provides three private ACP requests on either transport:
+
+```text
+_goose/unstable/session/control/status
+_goose/unstable/session/control/pause
+_goose/unstable/session/control/resume
+```
+
+Each takes `{"sessionId":"native-session-id"}` and returns `sessionId`,
+`phase`, `activeRunId`, `heldInput` and `detail`. They address only sessions
+already owned by the live runtime; they do not load history, attach a client
+or start tools. Pause returns immediately. Poll status until `phase` is
+`paused`; `running` permits execution even when idle, and `pausing` means
+work or settlement is outstanding.
+An earlier native operation may have returned a failure; its diagnostic still
+reaches the conversational caller. Pause acknowledges settled execution rather
+than certifying that every preceding operation succeeded.
+
+Pause finishes the admitted native step, its effects and hooks, and its
+foreground delegate group before blocking another step. Pending approval/form
+responses remain accepted, but their waits delay acknowledgement. New steers
+are rejected while pause is requested; accepted steers keep their native run
+lifetime. One normal prompt can wait unsaved before submission hooks. Resume
+releases it once; cancelling it saves no prompt. Idle resume starts no model
+request. Cancellation remains available, and finalization must settle before
+pause can be acknowledged again.
+
+A child task panic, missing terminal outcome or abandoned admitted work leaves
+an incomplete-settlement diagnostic. Triggers include a dropped prompt or steer
+hook, abrupt conversational transport loss, and close/release during execution.
+Such a session refuses all ordinary execution, pause acknowledgement and resume
+until the process is replaced. A returned parent error can also cause this refusal
+if it abandons a still-running foreground delegate. Cancellation while merely
+waiting for admission and an ordinarily failed child with completed cleanup do
+not cause that refusal.
+Cooperative cancellation uses native settlement. Explicit close/release during a
+turn can end it before native cancellation outcomes are written, leaving
+unanswered requests pending. Closing an HTTP request or SSE subscription alone
+does not terminate the logical ACP connection; explicit
+termination can abandon admitted work. Pause is process-local and never resumes
+automatically on disconnection. It excludes background naming and display labels;
+live voice and requested pause mutually refuse. Context inspection, editing and
+compaction control remain separate work.
 
 :::info
 This command is automatically invoked by ACP-compatible clients and is not typically run directly by users. The client manages the lifecycle of the `goose acp` process. See [Set up goose in Zed](/docs/guides/zed) for an editor setup example, or [Build an app with goose](/docs/gdk/acp) to create your own client.

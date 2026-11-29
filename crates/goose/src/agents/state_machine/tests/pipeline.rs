@@ -223,6 +223,7 @@ impl TestPipeline {
                 services.runtime.steer_queue(&self.session_id),
             )
             .await
+            .0
     }
 
     pub(super) async fn with_goose_mode(self, mode: GooseMode) -> Self {
@@ -690,6 +691,7 @@ impl TestPipeline {
             &self.tool_snapshot(self.services().await),
             &self.session_id,
             &emit,
+            None,
         )
         .await?;
         drop(emit);

@@ -115,16 +115,9 @@ impl ResponseGate {
     }
 
     pub(super) async fn entered(&self) {
-        let gate = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let (state, changed) = &*gate.state;
-            let mut state = state.lock().unwrap();
-            while !state.entered {
-                state = changed.wait(state).unwrap();
-            }
-        })
-        .await
-        .unwrap();
+        while !self.state.0.lock().unwrap().entered {
+            tokio::task::yield_now().await;
+        }
     }
 
     pub(super) fn release(&self) {

@@ -67,8 +67,14 @@ impl AcpConnection {
         let session_id = req.session_id.clone();
         let session = self.load_live_voice_session(&session_id).await?;
         let reservation = self
-            .live_voice
-            .reserve_interaction(&session_id, session.goose_mode)
+            .services
+            .runtime
+            .ensure_control(&session_id)
+            .with_running(|| {
+                self.live_voice
+                    .reserve_interaction(&session_id, session.goose_mode)
+            })
+            .internal_err()?
             .map_err(map_live_voice_error)?;
         let transcript_publisher = Self::live_transcript_publisher(cx, &req.session_id);
         self.open_live_session(&req.session_id)

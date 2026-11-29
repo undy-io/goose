@@ -201,10 +201,28 @@ async fn run_once_with(
         Operation::<Parent, ConversationEffect>::run(operation, &Parent, &conversation, emit)
             .await
             .unwrap();
+    delivered(result)
+}
+
+fn delivered(result: OperationResult<ConversationEffect>) -> Vec<Message> {
     match result {
         OperationResult::NotApplicable => Vec::new(),
         OperationResult::Applied(result) => appended(result.effects),
     }
+}
+
+async fn drain_with(
+    operation: &SubagentOperation<Parent>,
+    messages: &[Message],
+    emit: &Emitter,
+) -> Vec<Message> {
+    let conversation = Conversation::new_unvalidated(messages.to_vec());
+    delivered(
+        operation
+            .drain_running(&Parent, &conversation, emit)
+            .await
+            .unwrap(),
+    )
 }
 
 fn interrupt(operation: &SubagentOperation<Parent>, messages: &[Message]) {
@@ -284,6 +302,69 @@ async fn running_subagents_are_delivered_one_per_pass_and_started_once() {
             "finished a, 0 remaining",
         ]
     );
+}
+
+#[tokio::test]
+async fn draining_preserves_running_updates_without_starting_queued_children() {
+    let runner = Arc::new(FakeRunner::default());
+    let a = runner.running("a");
+    let b = runner.running("b");
+    runner.finished("c", SubagentOutcome::Completed("c done".into()));
+    let operation = operation(&runner).with_max_concurrency(NonZeroUsize::new(2).unwrap());
+    let mut messages = vec![start(&["a", "b", "c"])];
+    interrupt(&operation, &messages);
+    let (emit, mut rx) = watched_emitter();
+    emit.cancel_token().cancel();
+
+    b.notify();
+    b.to_parent("approval needed");
+    b.finish(SubagentOutcome::Completed("b done".into()));
+    let saved = drain_with(&operation, &messages, &emit).await;
+    assert_eq!(texts(&saved), ["Subagent b completed: b done"]);
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        AgentEvent::McpNotification(_)
+    ));
+    assert_eq!(shown(&mut rx), ["approval needed"]);
+    messages.extend(saved);
+
+    a.finish(SubagentOutcome::Cancelled);
+    let saved = drain_with(&operation, &messages, &emit).await;
+    assert_eq!(
+        texts(&saved),
+        ["Subagent a was cancelled before it finished."]
+    );
+    messages.extend(saved);
+    assert!(drain_with(&operation, &messages, &emit).await.is_empty());
+    assert_eq!(runner.started(), ["a", "b"]);
+    assert!(!operation.settlement_incomplete());
+
+    messages.extend(run_once(&operation, &messages).await);
+    assert_eq!(runner.started(), ["a", "b", "c"]);
+    assert!(run_once(&operation, &messages).await.is_empty());
+}
+
+#[tokio::test]
+async fn cancellation_after_drain_records_only_the_unstarted_children() {
+    let runner = Arc::new(FakeRunner::default());
+    let a = runner.running("a");
+    runner.finished("b", SubagentOutcome::Completed("not started".into()));
+    let operation = operation(&runner).with_max_concurrency(NonZeroUsize::new(1).unwrap());
+    let mut messages = vec![start(&["a", "b"])];
+    interrupt(&operation, &messages);
+    let emit = emitter();
+    emit.cancel_token().cancel();
+    a.finish(SubagentOutcome::Cancelled);
+    messages.extend(drain_with(&operation, &messages, &emit).await);
+
+    let saved = stop_with(&operation, &messages, &emit).await;
+    assert_eq!(
+        texts(&saved),
+        ["Subagent b was cancelled before it finished."]
+    );
+    messages.extend(saved);
+    assert!(stop_with(&operation, &messages, &emit).await.is_empty());
+    assert_eq!(runner.started(), ["a"]);
 }
 
 #[tokio::test]
@@ -377,6 +458,7 @@ async fn a_failed_subagent_started_again_runs_until_it_finishes() {
 
     let delivered = run_once(&operation, &messages).await;
     assert_eq!(texts(&delivered), ["Subagent x failed: boom\ndetails"]);
+    assert!(!operation.settlement_incomplete());
     messages.extend(delivered);
     assert!(run_once(&operation, &messages).await.is_empty());
 
@@ -442,13 +524,38 @@ async fn messages_from_a_running_subagent_reach_the_parent_before_its_result() {
 async fn a_subagent_whose_updates_end_without_an_outcome_has_failed() {
     let runner = Arc::new(FakeRunner::default());
     drop(runner.running("a"));
+    let operation = operation(&runner);
 
-    let delivered = run_once(&operation(&runner), &[start(&["a"])]).await;
+    let delivered = run_once(&operation, &[start(&["a"])]).await;
 
     assert_eq!(
         texts(&delivered),
         ["Subagent a failed: it ended without an outcome"]
     );
+    assert!(operation.settlement_incomplete());
+}
+
+#[tokio::test]
+async fn typed_incomplete_settlement_preserves_failure_through_drain_and_finalization() {
+    for finalize in [false, true] {
+        let runner = Arc::new(FakeRunner::default());
+        let a = runner.running("a");
+        let operation = operation(&runner);
+        let mut messages = vec![start(&["a"])];
+        interrupt(&operation, &messages);
+        a.0.send(SubagentUpdate::IncompleteSettlement).unwrap();
+        a.finish(SubagentOutcome::Failed("cleanup incomplete".into()));
+        let saved = if finalize {
+            stop(&operation, &messages).await
+        } else {
+            drain_with(&operation, &messages, &emitter()).await
+        };
+        assert_eq!(texts(&saved), ["Subagent a failed: cleanup incomplete"]);
+        messages.extend(saved);
+        assert!(operation.settlement_incomplete());
+        assert!(stop(&operation, &messages).await.is_empty());
+        assert!(operation.settlement_incomplete());
+    }
 }
 
 #[tokio::test]

@@ -98,7 +98,10 @@ fn typesafe_provider(config: &Config) -> anyhow::Result<Arc<dyn DecisionProvider
 
 pub(crate) fn build_state_machine(
     config: StateMachineConfig<'_>,
-) -> StateMachine<'_, Session, GooseEffect> {
+) -> (
+    StateMachine<'_, Session, GooseEffect>,
+    Arc<SubagentOperation<Session>>,
+) {
     let StateMachineConfig {
         provider,
         model_config,
@@ -124,6 +127,13 @@ pub(crate) fn build_state_machine(
         context_relevance,
     } = config;
     let manages_own_context = provider.manages_own_context();
+    let subagents = Arc::new(
+        SubagentOperation::new(Arc::new(subagent_runner)).with_max_concurrency(
+            Config::global()
+                .get_param::<NonZeroUsize>("GOOSE_MAX_CONCURRENT_SUBAGENTS")
+                .unwrap_or(NonZeroUsize::new(5).unwrap()),
+        ),
+    );
 
     let skills: Arc<dyn Operation<Session, GooseEffect> + '_> = Arc::new(
         SkillOperation::new(Arc::new(GooseSkillSource)).with_no_skills_help(NO_SKILLS_HELP),
@@ -148,13 +158,7 @@ pub(crate) fn build_state_machine(
         )),
         Arc::new(RemainingToolCallsOperation),
         Arc::new(UnhandledToolCallsOperation::new()),
-        Arc::new(
-            SubagentOperation::new(Arc::new(subagent_runner)).with_max_concurrency(
-                Config::global()
-                    .get_param::<NonZeroUsize>("GOOSE_MAX_CONCURRENT_SUBAGENTS")
-                    .unwrap_or(NonZeroUsize::new(5).unwrap()),
-            ),
-        ),
+        subagents.clone(),
         Arc::new(SteerOperation::new(steer_queue)),
         Arc::new(BangCommandOperation::new("shell", "command")),
     ];
@@ -217,5 +221,5 @@ pub(crate) fn build_state_machine(
     steps.extend(operations.into_iter().map(Step::Operation));
     steps.push(Step::Inference(inference));
 
-    StateMachine::new(steps, cancel)
+    (StateMachine::new(steps, cancel), subagents)
 }

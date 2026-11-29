@@ -66,6 +66,21 @@
       "responseType": "SteerSessionResponse_unstable"
     },
     {
+      "method": "_goose/unstable/session/control/status",
+      "requestType": "SessionControlStatusRequest_unstable",
+      "responseType": "SessionControlResponse_unstable"
+    },
+    {
+      "method": "_goose/unstable/session/control/pause",
+      "requestType": "SessionControlPauseRequest_unstable",
+      "responseType": "SessionControlResponse_unstable"
+    },
+    {
+      "method": "_goose/unstable/session/control/resume",
+      "requestType": "SessionControlResumeRequest_unstable",
+      "responseType": "SessionControlResponse_unstable"
+    },
+    {
       "method": "_goose/unstable/session/live-voice/availability",
       "requestType": "LiveVoiceAvailabilityRequest_unstable",
       "responseType": "LiveVoiceAvailabilityResponse_unstable"

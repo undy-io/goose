@@ -112,6 +112,7 @@ mod list_sessions;
 mod live_voice;
 mod load_session;
 mod local_inference;
+mod session_control;
 pub use crate::live_voice::LiveVoiceService;
 mod manage_sessions;
 mod message_meta;
@@ -2404,10 +2405,25 @@ impl AcpConnection {
             return Err(error);
         }
 
-        if let Err(error) = self
+        let control = self.services.runtime.ensure_control(&session_id);
+        let preparation = match control.admit(&cancel_token, true).await.internal_err() {
+            Ok(Some(preparation)) => preparation,
+            Ok(None) => {
+                self.clear_active_run(&session_id, &run_id).await;
+                Self::send_active_run_update(cx, &args.session_id, None)?;
+                return Ok(PromptResponse::new(StopReason::Cancelled));
+            }
+            Err(error) => {
+                self.clear_active_run(&session_id, &run_id).await;
+                let _ = Self::send_active_run_update(cx, &args.session_id, None);
+                return Err(error);
+            }
+        };
+        let progress = self
             .send_local_inference_progress_update(cx, &args.session_id, &session_id)
-            .await
-        {
+            .await;
+        preparation.complete();
+        if let Err(error) = progress {
             self.clear_active_run(&session_id, &run_id).await;
             let _ = Self::send_active_run_update(cx, &args.session_id, None);
             return Err(error);
@@ -2514,7 +2530,11 @@ impl AcpConnection {
 
         if let Some(token) = token {
             info!(session_id = %session_id, "prompt cancelled");
-            token.cancel();
+            if let Some(control) = self.services.runtime.control(&session_id) {
+                control.begin_settlement(|| token.cancel());
+            } else {
+                token.cancel();
+            }
         } else if !self.has_session(&session_id) {
             warn!(session_id = %session_id, "cancel request for unknown session");
         }

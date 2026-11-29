@@ -22,6 +22,7 @@ pub mod retry;
 #[cfg(feature = "scheduler")]
 mod schedule_tool;
 mod services;
+pub(crate) mod session_control;
 mod session_hooks;
 mod session_runtime;
 pub mod state_machine;

@@ -1,3 +1,4 @@
+use super::session_control::AdmittedWork;
 use crate::{
     agents::{
         final_output_tool::FinalOutputTool, state_machine::messages_since_kickoff, AgentEvent,
@@ -107,9 +108,21 @@ impl ForegroundSubagentRunner {
         tool_call_id: Option<String>,
     ) -> BoxStream<'static, SubagentUpdate> {
         let (to_parent, from_subagent) = mpsc::unbounded_channel();
+        let parent_id = subagent
+            .parent_session_id
+            .as_deref()
+            .expect("foreground child has a validated parent");
+        let settlement = self
+            .services
+            .runtime
+            .ensure_control(parent_id)
+            .track_settlement();
         spawn_run(
-            self.clone().run(subagent, cancel, tool_call_id, to_parent),
+            self.clone()
+                .run(subagent, cancel.clone(), tool_call_id, to_parent),
             from_subagent,
+            cancel,
+            settlement,
         )
     }
 
@@ -191,17 +204,53 @@ impl ForegroundSubagentRunner {
 fn spawn_run(
     run: impl Future<Output = SubagentOutcome> + Send + 'static,
     mut from_subagent: mpsc::UnboundedReceiver<SubagentUpdate>,
+    cancel: CancellationToken,
+    settlement: AdmittedWork,
 ) -> BoxStream<'static, SubagentUpdate> {
-    let task = AbortOnDropHandle::new(tokio::spawn(run.in_current_span()));
+    let task = SubagentTask {
+        task: Some(AbortOnDropHandle::new(tokio::spawn(
+            async move {
+                let outcome = run.await;
+                settlement.complete();
+                outcome
+            }
+            .in_current_span(),
+        ))),
+        cancel,
+    };
     Box::pin(async_stream::stream! {
+        let mut task = task;
         while let Some(update) = from_subagent.recv().await {
             yield update;
         }
-        yield SubagentUpdate::Finished(
-            task.await
-                .unwrap_or_else(|error| SubagentOutcome::Failed(error.to_string())),
-        );
+        let outcome = task.task.as_mut().unwrap().await;
+        drop(task.task.take());
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                yield SubagentUpdate::IncompleteSettlement;
+                SubagentOutcome::Failed(error.to_string())
+            }
+        };
+        yield SubagentUpdate::Finished(outcome);
     })
+}
+
+struct SubagentTask {
+    task: Option<AbortOnDropHandle<SubagentOutcome>>,
+    cancel: CancellationToken,
+}
+
+impl Drop for SubagentTask {
+    fn drop(&mut self) {
+        // Native cancellation may release the observer before child finalization.
+        // Let that existing cancelled task settle; its parent lease remains held.
+        if self.cancel.is_cancelled() {
+            if let Some(task) = self.task.take() {
+                drop(task.detach());
+            }
+        }
+    }
 }
 
 /// Aborting the parent's turn drops a running subagent's task, so the session is also ended
@@ -355,19 +404,24 @@ async fn build_subagent_prompt(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::time::Duration;
 
-    use futures::StreamExt;
+    use futures::{FutureExt, StreamExt};
 
     use super::{failure_reason, forward_tool_requests, spawn_run};
+    use crate::agents::session_control::SessionControl;
     use crate::conversation::message::{Message, MessageErrorKind};
     use goose_agent::subagent::{SubagentOutcome, SubagentUpdate};
+    use goose_sdk_types::custom_requests::SessionControlPhase;
     use tokio::sync::{mpsc, oneshot};
+    use tokio_util::sync::CancellationToken;
 
     #[tokio::test]
     async fn dropping_a_started_run_aborts_its_task() {
         let (alive, aborted) = oneshot::channel::<()>();
         let (to_parent, from_subagent) = mpsc::unbounded_channel();
+        let control = Arc::new(SessionControl::default());
         let run = spawn_run(
             async move {
                 let _alive = alive;
@@ -375,12 +429,57 @@ mod tests {
                 std::future::pending::<SubagentOutcome>().await
             },
             from_subagent,
+            CancellationToken::new(),
+            control.track_settlement(),
         );
 
         drop(run);
 
         let ended = tokio::time::timeout(Duration::from_secs(5), aborted).await;
         assert!(ended.expect("the task was not aborted").is_err());
+        assert!(control.resume().is_err());
+    }
+
+    #[tokio::test]
+    async fn cancelled_observer_drop_retains_settlement_until_the_existing_task_finishes() {
+        let control = Arc::new(SessionControl::default());
+        let cancel = CancellationToken::new();
+        let (entered, started) = oneshot::channel();
+        let (release, finish) = oneshot::channel();
+        let (to_parent, from_subagent) = mpsc::unbounded_channel();
+        let mut run = spawn_run(
+            async move {
+                drop(to_parent);
+                entered.send(()).unwrap();
+                finish.await.unwrap();
+                SubagentOutcome::Failed("clean failure after cancellation".into())
+            },
+            from_subagent,
+            cancel.clone(),
+            control.track_settlement(),
+        );
+        tokio::time::timeout(Duration::from_secs(5), started)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(run.next().now_or_never().is_none());
+        cancel.cancel();
+        drop(run);
+        control.request_pause(|| false).unwrap();
+        assert_eq!(
+            control.snapshot("parent", None).phase,
+            SessionControlPhase::Pausing
+        );
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while control.snapshot("parent", None).phase != SessionControlPhase::Paused {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("existing cancelled task settled without its observer");
+        assert!(control.snapshot("parent", None).detail.is_none());
+        control.resume().unwrap();
     }
 
     #[tokio::test]
@@ -396,6 +495,8 @@ mod tests {
                 SubagentOutcome::Completed("done".to_string())
             },
             from_subagent,
+            CancellationToken::new(),
+            Arc::new(SessionControl::default()).track_settlement(),
         );
 
         let updates: Vec<_> = run.collect().await;
@@ -433,6 +534,8 @@ mod tests {
                 SubagentOutcome::Completed("done".to_string())
             },
             from_subagent,
+            CancellationToken::new(),
+            Arc::new(SessionControl::default()).track_settlement(),
         );
         let updates: Vec<_> = run.collect().await;
         let [SubagentUpdate::ToolNotification {
@@ -465,20 +568,27 @@ mod tests {
     #[tokio::test]
     async fn a_panicking_run_is_reported_as_failed() {
         let (to_parent, from_subagent) = mpsc::unbounded_channel::<SubagentUpdate>();
+        let control = Arc::new(SessionControl::default());
         let run = spawn_run(
             async move {
                 let _to_parent = to_parent;
                 panic!("subagent crashed")
             },
             from_subagent,
+            CancellationToken::new(),
+            control.track_settlement(),
         );
 
         let updates: Vec<_> = run.collect().await;
 
         assert!(matches!(
             updates.as_slice(),
-            [SubagentUpdate::Finished(SubagentOutcome::Failed(_))]
+            [
+                SubagentUpdate::IncompleteSettlement,
+                SubagentUpdate::Finished(SubagentOutcome::Failed(_))
+            ]
         ));
+        assert!(control.resume().is_err());
     }
 
     #[test]

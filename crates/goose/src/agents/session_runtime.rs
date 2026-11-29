@@ -7,6 +7,7 @@ use tokio::sync::mpsc;
 
 use super::active_run::ActiveRunRegistry;
 use super::extension_manager::ClientContext;
+use super::session_control::SessionControl;
 use super::tool_confirmation_coordinator::ToolConfirmationCoordinator;
 use crate::conversation::message::Message;
 use crate::session::SessionNameUpdate;
@@ -27,6 +28,7 @@ pub struct SessionRuntime {
     attachments: Mutex<HashMap<String, IndexMap<u64, Attachment>>>,
     steer_queues: Mutex<HashMap<String, SteerQueue>>,
     lifetimes: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    controls: Mutex<HashMap<String, Arc<SessionControl>>>,
     pub(super) confirmations: ToolConfirmationCoordinator,
     pub runs: Arc<ActiveRunRegistry>,
 }
@@ -39,6 +41,7 @@ impl SessionRuntime {
             attachments: Mutex::new(HashMap::new()),
             steer_queues: Mutex::new(HashMap::new()),
             lifetimes: Mutex::new(HashMap::new()),
+            controls: Mutex::new(HashMap::new()),
             confirmations: ToolConfirmationCoordinator::new(),
             runs: Arc::new(ActiveRunRegistry::default()),
         }
@@ -49,6 +52,7 @@ impl SessionRuntime {
     /// busy one. When every other session is busy the limit is exceeded until a turn ends
     /// or another session is touched.
     pub(super) fn touch(&self, session_id: &str) -> Vec<String> {
+        self.ensure_control(session_id);
         let mut resident = self.resident.lock().expect("session runtime poisoned");
         resident.put(session_id.to_string(), ());
         self.over_limit(&mut resident, Some(session_id))
@@ -96,6 +100,7 @@ impl SessionRuntime {
     }
 
     pub(super) fn attach(&self, session_id: &str, connection: u64, attachment: Attachment) {
+        self.ensure_control(session_id);
         let mut attachments = self.attachments.lock().expect("session runtime poisoned");
         let connections = attachments.entry(session_id.to_string()).or_default();
         connections.shift_remove(&connection);
@@ -172,33 +177,92 @@ impl SessionRuntime {
             .remove(session_id);
     }
 
-    /// Whether an eviction candidate must stay: touched again since it was chosen, or busy
-    /// (then it goes back to the resident set).
-    pub(super) fn keep_resident(&self, session_id: &str) -> bool {
+    /// Commits idle eviction atomically with management and admission. The caller holds
+    /// the native lifetime lock through subsequent asynchronous resource cleanup.
+    pub(super) fn evict_if_idle(&self, session_id: &str) -> bool {
         let mut resident = self.resident.lock().expect("session runtime poisoned");
+        let mut controls = self.controls.lock().expect("session runtime poisoned");
         if resident.contains(session_id) {
-            return true;
+            return false;
         }
-        if self.is_busy(session_id) {
+        let native_busy =
+            || self.confirmations.has_active_turn(session_id) || self.runs.is_active(session_id);
+        let idle = controls.get(session_id).map_or_else(
+            || !native_busy(),
+            |control| control.retire_if_idle(native_busy),
+        );
+        if !idle {
             resident.put(session_id.to_string(), ());
             resident.demote(session_id);
-            return true;
+            return false;
         }
-        false
+        controls.remove(session_id);
+        self.forget_state(session_id);
+        true
     }
 
     /// A Live conversation runs without a turn, and a prompt registers its run before
     /// its turn starts.
     fn is_busy(&self, session_id: &str) -> bool {
-        self.confirmations.has_active_turn(session_id) || self.runs.is_active(session_id)
+        self.confirmations.has_active_turn(session_id)
+            || self.runs.is_active(session_id)
+            || self
+                .control(session_id)
+                .is_some_and(|control| control.is_busy())
+    }
+
+    pub(crate) fn control(&self, session_id: &str) -> Option<Arc<SessionControl>> {
+        self.controls
+            .lock()
+            .expect("session runtime poisoned")
+            .get(session_id)
+            .cloned()
+    }
+
+    pub(crate) fn with_owned_control<T>(
+        &self,
+        session_id: &str,
+        action: impl FnOnce(&Arc<SessionControl>) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        // Match LRU's lock order and keep lookup/action atomic with forget.
+        let resident = self.resident.lock().expect("session runtime poisoned");
+        let controls = self.controls.lock().expect("session runtime poisoned");
+        let control = controls
+            .get(session_id)
+            .filter(|control| {
+                resident.contains(session_id)
+                    || self.is_open(session_id)
+                    || self.runs.is_active(session_id)
+                    || control.is_busy()
+            })
+            .ok_or_else(|| anyhow::anyhow!("session is not owned by the live runtime"))?;
+        action(control)
+    }
+
+    pub(crate) fn ensure_control(&self, session_id: &str) -> Arc<SessionControl> {
+        self.controls
+            .lock()
+            .expect("session runtime poisoned")
+            .entry(session_id.into())
+            .or_default()
+            .clone()
     }
 
     /// Drops everything kept for the session and cancels its run.
     pub(super) fn forget(&self, session_id: &str) {
-        self.resident
-            .lock()
-            .expect("session runtime poisoned")
-            .pop(session_id);
+        let mut resident = self.resident.lock().expect("session runtime poisoned");
+        let mut controls = self.controls.lock().expect("session runtime poisoned");
+        if controls
+            .get(session_id)
+            .is_some_and(|control| !control.retain_on_forget(|| self.runs.is_active(session_id)))
+        {
+            controls.remove(session_id);
+        }
+        resident.pop(session_id);
+        self.forget_state(session_id);
+    }
+
+    fn forget_state(&self, session_id: &str) {
         self.attachments
             .lock()
             .expect("session runtime poisoned")

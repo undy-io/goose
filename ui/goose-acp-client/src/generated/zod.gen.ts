@@ -423,6 +423,32 @@ export const zSteerSessionResponse_unstable = z.object({
     messageId: z.string()
 });
 
+export const zSessionControlStatusRequest_unstable = z.object({
+    sessionId: z.string()
+});
+
+export const zSessionControlPhase = z.enum([
+    'running',
+    'pausing',
+    'paused'
+]);
+
+export const zSessionControlResponse_unstable = z.object({
+    sessionId: z.string(),
+    phase: zSessionControlPhase,
+    activeRunId: z.string().nullish(),
+    heldInput: z.boolean(),
+    detail: z.string().nullish()
+});
+
+export const zSessionControlPauseRequest_unstable = z.object({
+    sessionId: z.string()
+});
+
+export const zSessionControlResumeRequest_unstable = z.object({
+    sessionId: z.string()
+});
+
 /**
  * Ask whether a new or existing chat can enter direct Live voice.
  */
@@ -2374,6 +2400,9 @@ export const zExtRequest = z.object({
             zUpdateWorkingDirRequest_unstable,
             zSetSessionSystemPromptRequest_unstable,
             zSteerSessionRequest_unstable,
+            zSessionControlStatusRequest_unstable,
+            zSessionControlPauseRequest_unstable,
+            zSessionControlResumeRequest_unstable,
             zLiveVoiceAvailabilityRequest_unstable,
             zLiveVoiceStartRequest_unstable,
             zLiveVoiceStopRequest_unstable,
@@ -2492,6 +2521,7 @@ export const zExtResponse = z.union([
                 zAppsImportResponse_unstable,
                 zAppsDeleteResponse_unstable,
                 zSteerSessionResponse_unstable,
+                zSessionControlResponse_unstable,
                 zLiveVoiceAvailabilityResponse_unstable,
                 zLiveVoiceStartResponse_unstable,
                 zDiagnosticsGetResponse_unstable,

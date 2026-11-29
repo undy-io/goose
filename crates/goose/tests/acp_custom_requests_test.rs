@@ -262,6 +262,58 @@ fn test_live_voice_availability_is_bound_to_an_accessible_main_session() {
 
 #[test]
 #[serial]
+#[cfg(feature = "live-voice")]
+fn failed_voice_start_does_not_make_a_stored_session_live_for_management() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let _guard = env_lock::lock_env([
+        ("GOOSE_LIVE_VOICE_ENABLED", None::<&str>),
+        ("OPENAI_API_KEY", None::<&str>),
+    ]);
+    write_acp_global_config(DEFAULT_ACP_TEST_CONFIG);
+    run_test(async {
+        let data_root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let stored = seed_policy_session(data_root.path(), cwd.path()).await;
+        let activations = Arc::new(AtomicUsize::new(0));
+        let observed = activations.clone();
+        let provider_factory: AcpProviderFactory = Arc::new(move |_| {
+            observed.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { anyhow::bail!("stored session must remain inactive") })
+        });
+        let conn = AcpServerConnection::new(
+            TestConnectionConfig {
+                data_root: data_root.path().to_path_buf(),
+                provider_factory: Some(provider_factory),
+                platform_tools_enabled: false,
+                ..Default::default()
+            },
+            OpenAiFixture::new(vec![], Arc::new(IgnoreSessionId)).await,
+        )
+        .await;
+        send_custom(
+            conn.cx(),
+            "_goose/unstable/session/live-voice/start",
+            serde_json::json!({"sessionId": stored.id, "offerSdp": "offer"}),
+        )
+        .await
+        .expect_err("disabled voice cannot reserve this stored session");
+        for operation in ["status", "pause", "resume"] {
+            let error = send_custom(
+                conn.cx(),
+                &format!("_goose/unstable/session/control/{operation}"),
+                serde_json::json!({"sessionId": stored.id}),
+            )
+            .await
+            .expect_err("failed reservation must not establish runtime ownership");
+            assert!(error.to_string().contains("not owned by the live runtime"));
+        }
+        assert_eq!(activations.load(Ordering::SeqCst), 0);
+    });
+}
+
+#[test]
+#[serial]
 fn test_custom_get_extensions() {
     let config_key = "test-stdio-acp-mutation-flow";
     let _guard = env_lock::lock_env([("EXTENSIONS", None::<&str>)]);

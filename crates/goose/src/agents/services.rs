@@ -7,10 +7,12 @@ use anyhow::{anyhow, Context, Result};
 use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use goose_agent::steer::SteerQueue;
+use goose_agent::subagent::SubagentOperation;
 use tracing_futures::Instrument;
 
 use super::delegation_profile::DelegationProfileCatalog;
 use super::gen_ai_telemetry;
+use super::session_control::ExecutionGuard;
 use super::tool_confirmation_coordinator::{ActiveTurnGuard, ConfirmationAnswer};
 use crate::action_required_manager::ElicitationOutcome;
 use crate::agents::extension::{ExtensionConfig, ExtensionError, ExtensionResult};
@@ -368,6 +370,35 @@ fn agent_visible_message_text(message: &Message) -> String {
 }
 
 impl StateMachineServices {
+    pub(crate) fn control_status(
+        &self,
+        session_id: &str,
+    ) -> Result<goose_sdk_types::custom_requests::SessionControlResponse> {
+        self.runtime.with_owned_control(session_id, |control| {
+            Ok(control.snapshot(session_id, self.runtime.runs.agent_run_id(session_id)))
+        })
+    }
+
+    pub(crate) fn control_pause(
+        &self,
+        session_id: &str,
+    ) -> Result<goose_sdk_types::custom_requests::SessionControlResponse> {
+        self.runtime.with_owned_control(session_id, |control| {
+            control.request_pause(|| self.runtime.runs.live_active(session_id))?;
+            Ok(control.snapshot(session_id, self.runtime.runs.agent_run_id(session_id)))
+        })
+    }
+
+    pub(crate) fn control_resume(
+        &self,
+        session_id: &str,
+    ) -> Result<goose_sdk_types::custom_requests::SessionControlResponse> {
+        self.runtime.with_owned_control(session_id, |control| {
+            control.resume()?;
+            Ok(control.snapshot(session_id, self.runtime.runs.agent_run_id(session_id)))
+        })
+    }
+
     pub(crate) async fn release_tool_session(&self, session_id: &str) {
         self.platform_extensions.release(session_id);
         self.extension_manager.release(session_id).await;
@@ -581,10 +612,12 @@ impl StateMachineServices {
     }
 
     pub async fn steer(&self, session_id: &str, message: Message) -> Result<()> {
-        let session = self.session_manager.get_session(session_id, false).await?;
+        let mut work = self.runtime.ensure_control(session_id).try_admit()?;
+        let session = work.check(self.session_manager.get_session(session_id, false).await)?;
         let prompt = agent_visible_message_text(&message);
         self.runtime.steer(session_id, message).await;
         self.emit_user_prompt_submit(&session, prompt).await;
+        work.complete();
         Ok(())
     }
 
@@ -682,10 +715,9 @@ impl StateMachineServices {
     async fn evict(&self, candidates: Vec<String>) {
         for session_id in candidates {
             let _lifetime = self.runtime.lock_lifetime(&session_id).await;
-            if self.runtime.keep_resident(&session_id) {
-                continue;
+            if self.runtime.evict_if_idle(&session_id) {
+                self.release_resources(&session_id).await;
             }
-            self.release(&session_id).await;
         }
     }
 
@@ -712,6 +744,10 @@ impl StateMachineServices {
 
     async fn release(&self, session_id: &str) {
         self.runtime.forget(session_id);
+        self.release_resources(session_id).await;
+    }
+
+    async fn release_resources(&self, session_id: &str) {
         self.session_manager
             .action_required()
             .forget_forwarded_from(session_id);
@@ -886,7 +922,10 @@ impl StateMachineServices {
         session_config: SessionConfig,
         cancel: CancellationToken,
         steer_queue: SteerQueue,
-    ) -> StateMachine<'_, Session, GooseEffect> {
+    ) -> (
+        StateMachine<'_, Session, GooseEffect>,
+        Arc<SubagentOperation<Session>>,
+    ) {
         let tool_snapshot = self
             .runtime
             .confirmations
@@ -914,7 +953,10 @@ impl StateMachineServices {
         cancel: CancellationToken,
         steer_queue: SteerQueue,
         tool_snapshot: Arc<StdMutex<Option<Arc<ToolSnapshot>>>>,
-    ) -> StateMachine<'_, Session, GooseEffect> {
+    ) -> (
+        StateMachine<'_, Session, GooseEffect>,
+        Arc<SubagentOperation<Session>>,
+    ) {
         let settings = match &self.turn_settings {
             Some(settings) => settings.clone(),
             None => TurnSettings::from_config(provider.as_ref(), &model_config),
@@ -1065,21 +1107,28 @@ impl StateMachineServices {
         };
         self.evict(evicted).await;
         turn_guard.state().start_new_turn();
-
+        let control = self.runtime.ensure_control(&session_id);
+        let Some(mut work) = control.admit(&cancel, true).await? else {
+            return Ok(Box::pin(futures::stream::empty()));
+        };
         if let Some(schedule_id) = session_config.schedule_id.clone() {
-            session_manager
-                .update(&session_id)
-                .schedule_id(Some(schedule_id))
-                .apply()
-                .await?;
+            work.check(
+                session_manager
+                    .update(&session_id)
+                    .schedule_id(Some(schedule_id))
+                    .apply()
+                    .await,
+            )?;
         }
-        session_manager
-            .add_message(&session_config.id, &user_message)
-            .await?;
-        self.emit_hooks_for_saved_prompt(&session_config.id).await?;
+        work.check(
+            session_manager
+                .add_message(&session_config.id, &user_message)
+                .await,
+        )?;
+        work.check(self.emit_hooks_for_saved_prompt(&session_config.id).await)?;
 
         if !self.disable_session_naming {
-            let provider = self.provider(&session_config.id).await?;
+            let provider = work.check(self.provider(&session_config.id).await)?;
             let manager = session_manager.clone();
             let tx = self.runtime.session_names(&session_id);
             let id = session_id.clone();
@@ -1099,7 +1148,9 @@ impl StateMachineServices {
             });
         }
 
-        Ok(self.turn(session_config, cancel, turn_guard, true))
+        let execution = control.begin_execution();
+        work.complete();
+        Ok(self.turn(session_config, cancel, turn_guard, execution, true))
     }
 
     /// Runs a subagent on the conversation saved for it.
@@ -1114,8 +1165,14 @@ impl StateMachineServices {
             .session(&session_config.id)
             .try_start_turn()?;
         turn_guard.state().start_new_turn();
-        self.emit_hooks_for_saved_prompt(&session_config.id).await?;
-        Ok(self.turn(session_config, cancel, turn_guard, true))
+        let control = self.runtime.ensure_control(&session_config.id);
+        let Some(mut work) = control.admit(&cancel, false).await? else {
+            return Ok(Box::pin(futures::stream::empty()));
+        };
+        work.check(self.emit_hooks_for_saved_prompt(&session_config.id).await)?;
+        let execution = control.begin_execution();
+        work.complete();
+        Ok(self.turn(session_config, cancel, turn_guard, execution, true))
     }
 
     /// Continues a turn that stopped for tool confirmations, or `None` when there is none.
@@ -1147,10 +1204,15 @@ impl StateMachineServices {
         for request in pending_confirmations {
             turn_guard.state().register_request(request.id);
         }
+        let execution = self
+            .runtime
+            .ensure_control(&session_config.id)
+            .begin_execution();
         Ok(Some(self.turn(
             session_config,
             cancel,
             turn_guard,
+            execution,
             resume_from_persisted_response,
         )))
     }
@@ -1183,6 +1245,7 @@ impl StateMachineServices {
         session_config: SessionConfig,
         cancel: CancellationToken,
         turn_guard: ActiveTurnGuard,
+        execution: ExecutionGuard,
         run_first: bool,
     ) -> BoxStream<'static, Result<AgentEvent>> {
         let session_id = session_config.id.clone();
@@ -1190,55 +1253,108 @@ impl StateMachineServices {
         let turn_end = TurnEnd {
             services: Arc::clone(self),
             turn_guard: Some(turn_guard),
+            execution: Some(execution),
         };
         let events = async_stream::try_stream! {
             let mut turn_end = turn_end;
             let turn_guard = turn_end.turn_guard.as_ref().expect("held until the turn ends");
-            let mut run = run_first;
-            loop {
-                if run {
-                    let mut stream = services
-                        .run_machine(session_config.clone(), cancel.clone())
-                        .await?;
-                    let mut has_confirmations = false;
-                    while let Some(event) = stream.next().await {
-                        let event = event?;
-                        for request_id in services.tool_confirmation_request_ids(&event) {
-                            turn_guard.state().register_request(request_id);
-                            has_confirmations = true;
+            let execution = turn_end.execution.as_ref().expect("held until the turn ends");
+            let outcome = {
+                let events = async_stream::try_stream! {
+                    let mut run = run_first;
+                    loop {
+                        if run {
+                            let mut stream = services
+                                .run_machine(session_config.clone(), cancel.clone(), execution)
+                                .await?;
+                            let mut has_confirmations = false;
+                            while let Some(event) = stream.next().await {
+                                let event = event?;
+                                for request_id in services.tool_confirmation_request_ids(&event) {
+                                    turn_guard.state().register_request(request_id);
+                                    has_confirmations = true;
+                                }
+                                yield event;
+                            }
+                            if !has_confirmations {
+                                break;
+                            }
                         }
-                        yield event;
+                        if !turn_guard
+                            .state()
+                            .wait_for_all_confirmation_answers(&cancel)
+                            .await
+                        {
+                            break;
+                        }
+                        run = true;
                     }
-                    if !has_confirmations {
-                        break;
+                };
+                tokio::pin!(events);
+                let mut outcome: Result<()> = Ok(());
+                while let Some(event) = events.next().await {
+                    match event {
+                        Ok(event) => yield event,
+                        Err(error) => { outcome = Err(error); break; }
                     }
                 }
-                if !turn_guard
-                    .state()
-                    .wait_for_all_confirmation_answers(&cancel)
-                    .await
-                {
-                    break;
-                }
-                run = true;
+                outcome
+            };
+            if outcome.is_ok() {
+                turn_guard.state().clear_confirmations();
             }
-            turn_guard.state().clear_confirmations();
             turn_end.finish().await;
+            outcome?;
         };
         crate::session_context::with_session_id_stream(Some(session_id), Box::pin(events))
     }
 
-    async fn run_machine(
-        self: &Arc<Self>,
+    async fn run_machine<'a>(
+        self: &'a Arc<Self>,
         session_config: SessionConfig,
         cancel: CancellationToken,
-    ) -> Result<BoxStream<'_, Result<AgentEvent>>> {
+        execution: &'a ExecutionGuard,
+    ) -> Result<BoxStream<'a, Result<AgentEvent>>> {
+        execution.boundary(&cancel);
+        let Some(mut work) = execution.control().admit(&cancel, false).await? else {
+            execution.unsettled();
+            let snapshot = self
+                .runtime
+                .confirmations
+                .session(&session_config.id)
+                .tool_snapshot();
+            return Ok(Box::pin(async_stream::try_stream! {
+                // No operation was started in this preparation. Native finalization
+                // still supplies outcomes for retained unanswered tool requests.
+                let subagents = Arc::new(SubagentOperation::new(Arc::new(
+                    ForegroundSubagentRunner::new(Arc::clone(self)),
+                )));
+                let machine = StateMachine::new(
+                    vec![crate::agents::state_machine::Step::Operation(subagents.clone())],
+                    cancel.clone(),
+                );
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let emit = Emitter::new(tx, cancel);
+                let result = run_goose(
+                    &machine, self.session_manager.as_ref(), &self.hook_manager,
+                    &snapshot, &session_config.id, &emit, Some((execution, subagents.as_ref())),
+                ).await;
+                if subagents.settlement_incomplete() {
+                    execution.control().mark_incomplete("foreground delegate settlement incomplete");
+                }
+                result?;
+                drop(emit);
+                while let Some(event) = rx.recv().await { yield event; }
+            }));
+        };
+        execution.unsettled();
         let session_manager = self.session_manager.clone();
         let session_id = session_config.id.clone();
-        let provider = self.provider(&session_id).await?;
-        let model_config = self.effective_model_config_for_session(&session_id).await?;
+        let provider = work.check(self.provider(&session_id).await)?;
+        let model_config =
+            work.check(self.effective_model_config_for_session(&session_id).await)?;
 
-        let session = session_manager.get_session(&session_id, true).await?;
+        let session = work.check(session_manager.get_session(&session_id, true).await)?;
         let saved_provider_session_id = session
             .conversation
             .as_ref()
@@ -1263,11 +1379,12 @@ impl StateMachineServices {
             );
         }
 
-        let context_limit =
+        let context_limit = work.check(
             crate::context_limit::get_context_limit(provider.as_ref(), &model_config.model_name)
-                .await?;
+                .await,
+        )?;
         let steer_queue = self.runtime.steer_queue(&session_id);
-        let machine = self
+        let (machine, subagents) = self
             .create_state_machine(
                 provider,
                 model_config,
@@ -1284,6 +1401,7 @@ impl StateMachineServices {
             .session(&session_id)
             .tool_snapshot();
         let reply_span = tracing::Span::current();
+        work.complete();
 
         Ok(Box::pin(
             async_stream::try_stream! {
@@ -1299,6 +1417,7 @@ impl StateMachineServices {
                             &tool_snapshot,
                             &session_id,
                             &emit,
+                            Some((execution, subagents.as_ref())),
                         ),
                     );
                     tokio::pin!(run);
@@ -1310,6 +1429,9 @@ impl StateMachineServices {
                         }
                     }
                 };
+                if subagents.settlement_incomplete() {
+                    execution.control().mark_incomplete("foreground delegate settlement incomplete");
+                }
                 result?;
                 // Without this the drain below never ends: `run` only borrows the emitter.
                 drop(emit);
@@ -1540,10 +1662,14 @@ impl StateMachineServices {
 struct TurnEnd {
     services: Arc<StateMachineServices>,
     turn_guard: Option<ActiveTurnGuard>,
+    execution: Option<ExecutionGuard>,
 }
 
 impl TurnEnd {
     async fn finish(&mut self) {
+        if let Some(execution) = self.execution.take() {
+            execution.complete();
+        }
         drop(self.turn_guard.take());
         self.services.trim_sessions().await;
     }
@@ -1753,6 +1879,105 @@ mod tests {
 
             assert!(services.runtime.is_attached("new", 1));
             assert!(services.runtime.is_attached("busy", 1));
+        }
+
+        #[tokio::test]
+        async fn paused_session_survives_native_lru_pressure() {
+            let temp_dir = TempDir::new().unwrap();
+            let services = test_services(&temp_dir, 2);
+            services
+                .attach_session("paused", 1, attachment("client"))
+                .await;
+            services
+                .runtime
+                .ensure_control("paused")
+                .request_pause(|| false)
+                .unwrap();
+            services
+                .attach_session("idle", 1, attachment("client"))
+                .await;
+            services
+                .attach_session("recent", 1, attachment("client"))
+                .await;
+            assert!(services.runtime.is_attached("paused", 1));
+            assert!(services.runtime.is_attached("recent", 1));
+            assert!(!services.runtime.is_attached("idle", 1));
+        }
+
+        #[tokio::test]
+        async fn pause_winning_eviction_preserves_attachment_and_loaded_resources() {
+            let temp_dir = TempDir::new().unwrap();
+            let services = test_services(&temp_dir, 1);
+            let session_id =
+                session_with_fixture(&services, &temp_dir, "control_eviction", serve_fixture).await;
+            services
+                .attach_session(&session_id, 1, attachment("client"))
+                .await;
+            let before = fixture_identity(&services, &session_id, "control_eviction").await;
+            let candidates = services.runtime.touch("recent");
+            assert!(candidates.contains(&session_id));
+            services.control_pause(&session_id).unwrap();
+
+            services.evict(candidates).await;
+
+            assert!(services.runtime.is_attached(&session_id, 1));
+            assert_eq!(
+                before,
+                fixture_identity(&services, &session_id, "control_eviction").await,
+                "a successful pause preserves the loaded native resource"
+            );
+        }
+
+        #[tokio::test]
+        async fn eviction_winning_refuses_management_before_resource_cleanup() {
+            let temp_dir = TempDir::new().unwrap();
+            let services = test_services(&temp_dir, 1);
+            let session_id =
+                session_with_fixture(&services, &temp_dir, "retired_eviction", serve_fixture).await;
+            services
+                .attach_session(&session_id, 1, attachment("client"))
+                .await;
+            let before = fixture_identity(&services, &session_id, "retired_eviction").await;
+            assert!(services.runtime.touch("recent").contains(&session_id));
+
+            assert!(services.runtime.evict_if_idle(&session_id));
+
+            assert!(!services.runtime.is_attached(&session_id, 1));
+            assert!(services.control_status(&session_id).is_err());
+            assert!(services.control_pause(&session_id).is_err());
+            assert!(services.control_resume(&session_id).is_err());
+            assert_eq!(
+                before,
+                fixture_identity(&services, &session_id, "retired_eviction").await,
+                "logical retirement precedes native resource cleanup"
+            );
+            services.release_resources(&session_id).await;
+            assert_ne!(
+                before,
+                fixture_identity(&services, &session_id, "retired_eviction").await
+            );
+        }
+
+        async fn fixture_identity(
+            services: &Arc<StateMachineServices>,
+            session_id: &str,
+            fixture: &str,
+        ) -> String {
+            let tools = services.current_tools(session_id).await.unwrap();
+            let result = tools
+                .mcp
+                .call(
+                    rmcp::model::CallToolRequestParams::new(format!("{fixture}__inspect_context")),
+                    crate::agents::extension_manager::CallRequest::default(),
+                    tokio_util::sync::CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            let result = result.result.await.unwrap();
+            let text = result.content[0].as_text().unwrap();
+            let report: goose_test_support::mcp::ContextReport =
+                serde_json::from_str(&text.text).unwrap();
+            report.instance_id
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use anyhow::Result;
 use async_trait::async_trait;
 
+use crate::agents::session_control::ExecutionGuard;
 use crate::agents::state_machine::effects::GooseEffect;
 use crate::agents::state_machine::tool_hooks::{fire_post_tool_hooks, fire_pre_tool_hooks};
 use crate::agents::state_machine::usage;
@@ -13,7 +14,10 @@ use crate::conversation::Conversation;
 use crate::hooks::HookManager;
 use crate::session::{Session, SessionManager};
 use goose_agent::machine::{EffectHandler, EffectUsage, MachineSession, SessionLoader};
-use goose_agent::operation::{ConversationEffect, Emitter, MachineEffect, RunStatus};
+use goose_agent::operation::{
+    ConversationEffect, Emitter, MachineEffect, OperationResult, RunStatus,
+};
+use goose_agent::subagent::SubagentOperation;
 
 use super::ops_auto_effort::current_turn_effort;
 
@@ -257,6 +261,39 @@ impl EffectUsage<GooseEffect> for SessionManager {
     }
 }
 
+async fn settle_subagents(
+    machine: &super::StateMachine<'_, Session, GooseEffect>,
+    runtime: &TurnRuntime<'_>,
+    session_id: &str,
+    emit: &Emitter,
+    execution: &ExecutionGuard,
+    subagents: &SubagentOperation<Session>,
+) -> Result<()> {
+    let mut settlement = execution.control().track_settlement();
+    loop {
+        let session = settlement.check(runtime.load(session_id).await)?;
+        let conversation = session.conversation.as_ref().unwrap();
+        let OperationResult::Applied(mut result) =
+            settlement.check(subagents.drain_running(&session, conversation, emit).await)?
+        else {
+            break;
+        };
+        // Use the native persistence and post-hook path, with the latest parent.
+        settlement.check(
+            machine
+                .apply(runtime, &session, &mut result.effects, emit)
+                .await,
+        )?;
+    }
+    settlement.complete();
+    if subagents.settlement_incomplete() {
+        execution
+            .control()
+            .mark_incomplete("foreground delegate settlement incomplete");
+    }
+    Ok(())
+}
+
 pub(crate) async fn run(
     machine: &crate::agents::state_machine::StateMachine<'_, Session, GooseEffect>,
     runtime: &SessionManager,
@@ -264,6 +301,7 @@ pub(crate) async fn run(
     tool_snapshot: &StdMutex<Option<Arc<ToolSnapshot>>>,
     session_id: &str,
     emit: &Emitter,
+    controlled: Option<(&ExecutionGuard, &SubagentOperation<Session>)>,
 ) -> Result<Session> {
     let entry_session = runtime.load(session_id).await?;
     tracing::Span::current().record(
@@ -294,8 +332,47 @@ pub(crate) async fn run(
         usage: Default::default(),
     };
     loop {
-        let session = runtime.load(session_id).await?;
-        let mut result = machine.step(&session, emit).await?;
+        let mut work = if let Some((execution, subagents)) = controlled {
+            if subagents.settlement_incomplete() {
+                execution
+                    .control()
+                    .mark_incomplete("foreground delegate settlement incomplete");
+            }
+            match execution.try_step()? {
+                Some(work) => Some(work),
+                None => {
+                    settle_subagents(machine, &runtime, session_id, emit, execution, subagents)
+                        .await?;
+                    let session = runtime.load(session_id).await?;
+                    // Decision responses remain admissible; the turn owner waits for them.
+                    if !super::pending_tool_confirmations(session.conversation.as_ref().unwrap())
+                        .is_empty()
+                        && !emit.cancel_token().is_cancelled()
+                    {
+                        break;
+                    }
+                    execution.boundary(emit.cancel_token());
+                    let work = execution
+                        .control()
+                        .admit(emit.cancel_token(), false)
+                        .await?;
+                    execution.unsettled();
+                    work
+                }
+            }
+        } else {
+            None
+        };
+        let loaded = runtime.load(session_id).await;
+        let session = match &mut work {
+            Some(work) => work.check(loaded)?,
+            None => loaded?,
+        };
+        let result = machine.step(&session, emit).await;
+        let mut result = match &mut work {
+            Some(work) => work.check(result)?,
+            None => result?,
+        };
         let pre_tool_hooks =
             fire_pre_tool_hooks(hook_manager, tool_snapshot, &session, &result.effects);
         if let Some(Some(denials)) = emit
@@ -305,11 +382,24 @@ pub(crate) async fn run(
         {
             result.effects.push(emit.message(denials).into());
         }
-        machine
+        let applied = machine
             .apply(&runtime, &session, &mut result.effects, emit)
-            .await?;
+            .await;
+        match &mut work {
+            Some(work) => work.check(applied)?,
+            None => applied?,
+        };
+        if let Some(work) = work {
+            work.complete();
+        }
         if result.status != RunStatus::Continuing {
             break;
+        }
+    }
+    // Terminal steps bypass the next loop boundary, including cancellation.
+    if let Some((execution, subagents)) = controlled {
+        if execution.control().is_pause_requested() || !emit.cancel_token().is_cancelled() {
+            settle_subagents(machine, &runtime, session_id, emit, execution, subagents).await?;
         }
     }
     let session = machine.finalize(&runtime, session_id, emit).await?;
