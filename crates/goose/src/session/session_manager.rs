@@ -8,6 +8,7 @@ use crate::providers::base::CostSource;
 use crate::providers::base::Provider;
 use crate::recipe::validate_recipe::strip_unreferenced_parameters;
 use crate::recipe::Recipe;
+use crate::session::compaction::{clear_compaction_lineage, CompactionKind, CompactionWrite};
 use crate::session::export_markdown::export_session_to_markdown;
 use crate::session::extension_data::{EnabledExtensionsState, ExtensionData, ExtensionState};
 use crate::session::session_naming::{
@@ -183,6 +184,8 @@ pub struct Session {
     pub recipe: Option<Recipe>,
     pub user_recipe_values: Option<HashMap<String, String>>,
     pub conversation: Option<Conversation>,
+    #[serde(skip)]
+    pub stored_message_references: Option<Vec<i64>>,
     pub message_count: usize,
     #[serde(default)]
     pub last_message_at: Option<DateTime<Utc>>,
@@ -630,13 +633,23 @@ impl SessionManager {
         self.storage.replace_conversation(id, conversation).await
     }
 
-    pub(crate) async fn save_compacted_conversation(
+    pub(crate) async fn save_compaction(
         &self,
         id: &str,
-        conversation: &Conversation,
+        write: &mut CompactionWrite,
+    ) -> Result<()> {
+        self.storage.save_compaction(id, write).await
+    }
+
+    pub(crate) async fn set_stored_message_visibility(
+        &self,
+        id: &str,
+        reference: i64,
+        user_visible: bool,
+        agent_visible: bool,
     ) -> Result<()> {
         self.storage
-            .save_compacted_conversation(id, conversation)
+            .set_stored_message_visibility(id, reference, user_visible, agent_visible)
             .await
     }
 
@@ -1011,6 +1024,7 @@ impl Default for Session {
             recipe: None,
             user_recipe_values: None,
             conversation: None,
+            stored_message_references: None,
             message_count: 0,
             last_message_at: None,
             provider_name: None,
@@ -1030,7 +1044,15 @@ impl Default for Session {
 impl Session {
     pub fn without_messages(mut self) -> Self {
         self.conversation = None;
+        self.stored_message_references = None;
         self
+    }
+
+    pub(crate) fn stored_message_references(&self, conversation: &Conversation) -> Result<&[i64]> {
+        self.stored_message_references
+            .as_deref()
+            .filter(|references| references.len() == conversation.len())
+            .ok_or_else(|| anyhow::anyhow!("compaction requires aligned stored message references"))
     }
 }
 
@@ -1129,6 +1151,7 @@ impl sqlx::FromRow<'_, sqlx::sqlite::SqliteRow> for Session {
             recipe,
             user_recipe_values,
             conversation: None,
+            stored_message_references: None,
             message_count: row.try_get("message_count").unwrap_or(0) as usize,
             last_message_at,
             provider_name,
@@ -2074,7 +2097,7 @@ impl SessionStorage {
             .ok_or_else(|| anyhow::anyhow!("Session not found"))?;
 
         if include_messages {
-            let conv = self.get_conversation(&session.id).await?;
+            let (conv, references) = self.get_conversation(&session.id).await?;
             session.message_count = conv
                 .messages()
                 .iter()
@@ -2086,6 +2109,7 @@ impl SessionStorage {
                 .filter_map(|message| message_timestamp_to_datetime(message.created))
                 .max();
             session.conversation = Some(conv);
+            session.stored_message_references = Some(references);
         } else {
             let sql = format!(
                 "SELECT COUNT(*) FILTER (WHERE {}), MAX({}) FROM messages WHERE session_id = ?",
@@ -2422,7 +2446,7 @@ impl SessionStorage {
         })
     }
 
-    async fn get_conversation(&self, session_id: &str) -> Result<Conversation> {
+    async fn get_conversation(&self, session_id: &str) -> Result<(Conversation, Vec<i64>)> {
         let pool = self.pool().await?;
         let rows = sqlx::query_as::<_, StoredMessageRow>(
             "SELECT id, message_order, role, content_json, created_timestamp, metadata_json, message_id FROM messages WHERE session_id = ? ORDER BY message_order, id",
@@ -2432,13 +2456,16 @@ impl SessionStorage {
             .await?;
 
         let mut messages = Vec::new();
+        let mut references = Vec::new();
         for row in rows {
+            let reference = row.id;
             if let Some(message) = row.decode_message()? {
                 messages.push(message);
+                references.push(reference);
             }
         }
 
-        Ok(Conversation::new_unvalidated(messages))
+        Ok((Conversation::new_unvalidated(messages), references))
     }
 
     async fn add_message(&self, session_id: &str, message: &Message) -> Result<()> {
@@ -2566,9 +2593,10 @@ impl SessionStorage {
         for (order, (message, answered)) in
             conversation.messages().iter().zip(&answered).enumerate()
         {
-            let metadata_json = serde_json::to_string(
-                &super::durable_tool_metadata::metadata_for_storage(message, answered),
-            )?;
+            let mut metadata =
+                super::durable_tool_metadata::metadata_for_storage(message, answered);
+            clear_compaction_lineage(&mut metadata);
+            let metadata_json = serde_json::to_string(&metadata)?;
 
             let message_id = message
                 .id
@@ -2605,70 +2633,138 @@ impl SessionStorage {
         Self::replace_conversation_inner(pool, session_id, conversation).await
     }
 
-    async fn save_compacted_conversation(
-        &self,
-        session_id: &str,
-        conversation: &Conversation,
-    ) -> Result<()> {
+    async fn save_compaction(&self, session_id: &str, write: &mut CompactionWrite) -> Result<()> {
+        let tool_pair = matches!(write.kind, CompactionKind::ToolPair);
+        let original_count = write.original_references.len();
+        anyhow::ensure!(
+            original_count <= write.summary_index && write.summary_index < write.conversation.len(),
+            "compaction summary must be a new output"
+        );
         let pool = self.pool().await?;
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-        let answered = super::durable_tool_metadata::answered_tool_ids(conversation.messages());
-
-        let mut matched_rows = HashMap::new();
+        let answered =
+            super::durable_tool_metadata::answered_tool_ids(write.conversation.messages());
+        for ((message, answered), reference) in write
+            .conversation
+            .messages()
+            .iter()
+            .zip(&answered)
+            .zip(&write.original_references)
+        {
+            let stored_metadata: Option<Option<String>> = sqlx::query_scalar(
+                "SELECT metadata_json FROM messages WHERE session_id = ? AND id = ?",
+            )
+            .bind(session_id)
+            .bind(reference)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let mut metadata = stored_metadata
+                .ok_or(StoredContextError::MessageNotFound)?
+                .and_then(|json| serde_json::from_str::<MessageMetadata>(&json).ok())
+                .unwrap_or_default();
+            metadata.agent_visible = message.metadata.agent_visible;
+            if !tool_pair
+                && !super::durable_tool_metadata::retains_advertised_tools(message, answered)
+            {
+                super::durable_tool_metadata::clear_advertised_tools(&mut metadata);
+            }
+            sqlx::query("UPDATE messages SET metadata_json = ? WHERE id = ?")
+                .bind(serde_json::to_string(&metadata)?)
+                .bind(reference)
+                .execute(&mut *tx)
+                .await?;
+        }
         let mut next_order: i64 = sqlx::query_scalar(
             "SELECT COALESCE(MAX(message_order), -1) + 1 FROM messages WHERE session_id = ?",
         )
         .bind(session_id)
         .fetch_one(&mut *tx)
         .await?;
-        for (message, answered) in conversation.messages().iter().zip(&answered) {
-            let message_id = message
-                .id
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("compacted conversation message has no id"))?;
-            let stored_metadata_json = sqlx::query_as::<_, (i64, Option<String>)>(
-                "SELECT id, metadata_json FROM messages WHERE session_id = ? AND message_id = ? AND id > ? ORDER BY id LIMIT 1",
+        let mut latest = if tool_pair {
+            sqlx::query_scalar::<_, Option<i64>>(
+                "SELECT MAX(created_timestamp) FROM messages WHERE session_id = ?",
             )
             .bind(session_id)
-            .bind(message_id)
-            .bind(matched_rows.get(message_id).copied().unwrap_or(0))
-            .fetch_optional(&mut *tx)
-            .await?;
-            if let Some((row_id, stored_metadata_json)) = stored_metadata_json {
-                matched_rows.insert(message_id, row_id);
-                let mut metadata = stored_metadata_json
-                    .and_then(|json| serde_json::from_str::<MessageMetadata>(&json).ok())
-                    .unwrap_or_default();
-                metadata.agent_visible = message.metadata.agent_visible;
-                if !super::durable_tool_metadata::retains_advertised_tools(message, answered) {
-                    super::durable_tool_metadata::clear_advertised_tools(&mut metadata);
-                }
+            .fetch_one(&mut *tx)
+            .await?
+        } else {
+            None
+        };
+        let mut committed_summary = None;
+        for (index, (message, answered)) in write
+            .conversation
+            .messages()
+            .iter()
+            .zip(&answered)
+            .enumerate()
+            .skip(original_count)
+        {
+            let mut metadata =
+                super::durable_tool_metadata::metadata_for_storage(message, answered);
+            let created = message.created.max(latest.unwrap_or(message.created));
+            let inserted = sqlx::query(
+                "INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp, metadata_json, message_order) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&message.id).bind(session_id).bind(role_to_string(&message.role))
+            .bind(serde_json::to_string(&message.content)?).bind(created)
+            .bind(serde_json::to_string(&metadata)?).bind(next_order)
+            .execute(&mut *tx).await?;
+            if index == write.summary_index {
+                let reference = inserted.last_insert_rowid();
+                metadata.set_operation_note("compaction", "lineage", serde_json::json!({
+                    "kind": write.kind,
+                    "inputs": write.input_references.iter().map(i64::to_string).collect::<Vec<_>>(),
+                    "summary": reference.to_string(),
+                }));
                 sqlx::query("UPDATE messages SET metadata_json = ? WHERE id = ?")
                     .bind(serde_json::to_string(&metadata)?)
-                    .bind(row_id)
+                    .bind(reference)
                     .execute(&mut *tx)
                     .await?;
-            } else {
-                sqlx::query(
-                    "INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp, metadata_json, message_order) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                )
-                .bind(message_id)
-                .bind(session_id)
-                .bind(role_to_string(&message.role))
-                .bind(serde_json::to_string(&message.content)?)
-                .bind(message.created)
-                .bind(serde_json::to_string(
-                    &super::durable_tool_metadata::metadata_for_storage(message, answered),
-                )?)
-                .bind(next_order)
-                .execute(&mut *tx)
-                .await?;
-                next_order += 1;
+                committed_summary = Some((metadata, created));
             }
+            if tool_pair {
+                latest = Some(created);
+            }
+            next_order += 1;
         }
-
         sqlx::query("UPDATE sessions SET updated_at = datetime('now') WHERE id = ?")
             .bind(session_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        let (metadata, created) = committed_summary.unwrap();
+        let summary = &mut write.conversation.messages_mut()[write.summary_index];
+        summary.metadata = metadata;
+        summary.created = created;
+        Ok(())
+    }
+
+    async fn set_stored_message_visibility(
+        &self,
+        session_id: &str,
+        reference: i64,
+        user_visible: bool,
+        agent_visible: bool,
+    ) -> Result<()> {
+        let pool = self.pool().await?;
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let stored: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT metadata_json FROM messages WHERE session_id = ? AND id = ?",
+        )
+        .bind(session_id)
+        .bind(reference)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let mut metadata: MessageMetadata = stored
+            .ok_or(StoredContextError::MessageNotFound)?
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default();
+        metadata.user_visible = user_visible;
+        metadata.agent_visible = agent_visible;
+        sqlx::query("UPDATE messages SET metadata_json = ? WHERE id = ?")
+            .bind(serde_json::to_string(&metadata)?)
+            .bind(reference)
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
@@ -6530,10 +6626,17 @@ mod tests {
                 sm.import_session(&exported, None).await.unwrap().id
             }
             "compact" => {
-                sm.storage
-                    .save_compacted_conversation(&session_id, &conversation)
-                    .await
-                    .unwrap();
+                let loaded = sm.get_session(&session_id, true).await.unwrap();
+                let mut compacted = conversation.clone();
+                compacted.push(Message::assistant().with_id("summary").with_text("summary"));
+                let mut write = CompactionWrite {
+                    original_references: loaded.stored_message_references.unwrap(),
+                    input_references: Vec::new(),
+                    summary_index: conversation.len(),
+                    conversation: compacted,
+                    kind: super::super::CompactionKind::Manual,
+                };
+                sm.save_compaction(&session_id, &mut write).await.unwrap();
                 session_id.clone()
             }
             _ => unreachable!(),

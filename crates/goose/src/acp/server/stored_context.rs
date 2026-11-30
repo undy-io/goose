@@ -301,7 +301,7 @@ mod tests {
             .unwrap();
         let body = connection
             .on_read_stored_context_message(StoredContextMessageReadRequest {
-                session_id,
+                session_id: session_id.clone(),
                 reference: item.reference.clone(),
             })
             .await
@@ -310,6 +310,53 @@ mod tests {
         assert_eq!(body.order, native.order);
         assert_eq!(body.message, serde_json::to_value(native.message).unwrap());
         assert!(body.message.to_string().contains(secret));
+
+        let loaded = manager.get_session(&session_id, true).await.unwrap();
+        let references = loaded.stored_message_references.unwrap();
+        let mut summary = Message::user()
+            .with_text(secret)
+            .with_visibility(false, true);
+        summary.metadata.compaction_summary = true;
+        let mut conversation = loaded.conversation.unwrap();
+        conversation.messages_mut()[0].metadata.agent_visible = false;
+        conversation.messages_mut().push(summary);
+        let mut write = crate::session::CompactionWrite {
+            conversation,
+            original_references: references.clone(),
+            input_references: references,
+            summary_index: 1,
+            kind: crate::session::CompactionKind::ToolPair,
+        };
+        manager
+            .save_compaction(&session_id, &mut write)
+            .await
+            .unwrap();
+        let listed = connection
+            .on_list_stored_context_messages(StoredContextMessagesListRequest {
+                session_id: session_id.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let summary = &listed.messages[1];
+        assert!(summary.compaction_summary);
+        let listing = serde_json::to_string(&listed).unwrap();
+        assert!(!listing.contains(secret) && !listing.contains("lineage"));
+        let body = connection
+            .on_read_stored_context_message(StoredContextMessageReadRequest {
+                session_id,
+                reference: summary.reference.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            body.message,
+            serde_json::to_value(&write.conversation.messages()[1]).unwrap()
+        );
+        assert_eq!(
+            body.message["metadata"]["operations"]["compaction"]["lineage"]["summary"],
+            summary.reference
+        );
     }
 
     #[test]

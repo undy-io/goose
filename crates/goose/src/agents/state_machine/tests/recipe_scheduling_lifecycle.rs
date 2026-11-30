@@ -344,6 +344,17 @@ async fn final_output_nudge_goes_in_before_a_queued_steer() -> Result<()> {
 #[tokio::test]
 async fn recipe_retry_and_final_output_run_to_completion() -> Result<()> {
     let (pipeline, api) = test_pipeline().await?;
+    let mut summary = Message::assistant().with_text("prior summary");
+    summary.metadata.compaction_summary = true;
+    summary.metadata.set_operation_note(
+        "compaction",
+        "lineage",
+        json!({"summary":"99", "inputs":["42"], "kind":"manual"}),
+    );
+    summary
+        .metadata
+        .set_operation_note("compaction", "keep", json!(true));
+    pipeline.seed([summary]).await?;
     api.on("do the thing").reply("attempt");
     let recipe = Recipe::builder()
         .title("retry test")
@@ -368,6 +379,23 @@ async fn recipe_retry_and_final_output_run_to_completion() -> Result<()> {
     assert_eq!(exhausted.history_replacements(), 1);
     assert_eq!(api.call_count(), 2);
     exhausted.assert_message(-1, Error, "Maximum retry attempts (1) exceeded");
+    let assert_retired = |history: &crate::conversation::Conversation| {
+        let summary = history.iter().find(|m| m.is_compaction_summary()).unwrap();
+        assert!(summary
+            .metadata
+            .operation_note("compaction", "lineage")
+            .is_none());
+        assert_eq!(
+            summary.metadata.operation_note("compaction", "keep"),
+            Some(&json!(true))
+        );
+    };
+    assert_retired(exhausted.conversation());
+    for event in &exhausted.events {
+        if let crate::agents::AgentEvent::HistoryReplaced(history) = event {
+            assert_retired(history);
+        }
+    }
 
     let (pipeline, api) = test_pipeline().await?;
     let pipeline = pipeline.with_max_turns(2);

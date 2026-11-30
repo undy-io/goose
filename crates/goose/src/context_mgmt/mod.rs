@@ -94,6 +94,8 @@ pub fn is_compaction_summary(message: &Message) -> bool {
 
 pub struct CompactionResult {
     pub conversation: Conversation,
+    pub input_indices: Vec<usize>,
+    pub summary_index: usize,
     /// Billable usage of the summarization call, counting the raw model
     /// output even when it is rewritten to the rendered structured summary.
     pub usage: ProviderUsage,
@@ -177,7 +179,7 @@ pub async fn compact_messages(
 
     let messages_to_compact = messages.as_slice();
 
-    let (summary_message, summarization_usage) =
+    let (summary_message, summarization_usage, input_indices) =
         do_compact(provider, model_config, session_id, messages_to_compact).await?;
 
     // Create the final message list with updated visibility metadata:
@@ -192,6 +194,7 @@ pub async fn compact_messages(
         final_messages.push(updated_msg);
     }
 
+    let summary_index = final_messages.len();
     let summary_msg =
         summary_message.with_metadata(MessageMetadata::agent_only().with_compaction_summary());
 
@@ -248,6 +251,8 @@ pub async fn compact_messages(
 
     Ok(CompactionResult {
         conversation,
+        input_indices,
+        summary_index,
         usage: summarization_usage,
         retained_context_tokens,
     })
@@ -377,22 +382,22 @@ async fn do_compact(
     model_config: &ModelConfig,
     session_id: &str,
     messages: &[Message],
-) -> Result<(Message, ProviderUsage), anyhow::Error> {
+) -> Result<(Message, ProviderUsage, Vec<usize>), anyhow::Error> {
     // Keep stale per-turn state out of the summary.
-    let agent_visible_messages = Conversation::new_unvalidated(
-        messages
-            .iter()
-            .filter(|msg| !msg.is_turn_context())
-            .cloned(),
-    )
-    .agent_visible_messages();
+    let (source_indices, agent_visible_messages): (Vec<_>, Vec<_>) = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, msg)| !msg.is_turn_context() && msg.is_agent_visible())
+        .map(|(index, msg)| (index, msg.agent_visible_content()))
+        .filter(|(_, msg)| !msg.content.is_empty())
+        .unzip();
 
     let model = GooseCompactionModel {
         provider,
         model_config,
         session_id,
     };
-    let summary = goose_context_management::summarize(
+    let result = goose_context_management::summarize_with_inputs(
         &model,
         Some(&GooseTokenEstimator),
         &compaction_templates()?,
@@ -400,7 +405,12 @@ async fn do_compact(
     )
     .await?;
 
-    Ok((summary.message, summary.usage))
+    let input_indices = result
+        .input_indices
+        .into_iter()
+        .map(|index| source_indices[index])
+        .collect();
+    Ok((result.summary.message, result.summary.usage, input_indices))
 }
 
 pub use goose_context_management::format_message_for_compacting;
@@ -448,21 +458,33 @@ pub fn tool_ids_to_summarize(
         .collect()
 }
 
-fn agent_visible_tool_pair(conversation: &Conversation, tool_id: &str) -> Result<Vec<Message>> {
-    let matching_messages = conversation
+pub(crate) fn tool_pair_indices(conversation: &Conversation, tool_id: &str) -> Vec<usize> {
+    conversation
         .messages()
         .iter()
-        .filter(|m| {
+        .enumerate()
+        .filter(|(_, m)| {
             m.content.iter().any(|c| match c {
                 MessageContent::ToolRequest(req) => req.id == tool_id,
                 MessageContent::ToolResponse(resp) => resp.id == tool_id,
                 _ => false,
             })
         })
-        .cloned()
-        .collect::<Vec<_>>();
-    let matching_messages =
-        Conversation::new_unvalidated(matching_messages).agent_visible_messages();
+        .map(|(index, _)| index)
+        .collect()
+}
+
+fn agent_visible_tool_pair(
+    messages: &[Message],
+    tool_id: &str,
+) -> Result<(Vec<Message>, Vec<usize>)> {
+    let (input_indices, matching_messages): (Vec<_>, Vec<_>) = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| message.is_agent_visible())
+        .map(|(index, message)| (index, message.agent_visible_content()))
+        .filter(|(_, message)| !message.content.is_empty())
+        .unzip();
 
     let has_request = matching_messages.iter().any(|message| {
         message.content.iter().any(
@@ -480,7 +502,7 @@ fn agent_visible_tool_pair(conversation: &Conversation, tool_id: &str) -> Result
             tool_id
         ));
     }
-    Ok(matching_messages)
+    Ok((matching_messages, input_indices))
 }
 
 pub async fn summarize_tool_call(
@@ -490,7 +512,29 @@ pub async fn summarize_tool_call(
     conversation: &Conversation,
     tool_id: &str,
 ) -> Result<Message> {
-    let matching_messages = agent_visible_tool_pair(conversation, tool_id)?;
+    let matching_messages = tool_pair_indices(conversation, tool_id)
+        .into_iter()
+        .map(|index| conversation.messages()[index].clone())
+        .collect::<Vec<_>>();
+    Ok(summarize_tool_pair(
+        provider,
+        model_config,
+        session_id,
+        &matching_messages,
+        tool_id,
+    )
+    .await?
+    .0)
+}
+
+pub(crate) async fn summarize_tool_pair(
+    provider: &dyn Provider,
+    model_config: &ModelConfig,
+    session_id: &str,
+    messages: &[Message],
+    tool_id: &str,
+) -> Result<(Message, Vec<usize>)> {
+    let (matching_messages, input_indices) = agent_visible_tool_pair(messages, tool_id)?;
 
     let formatted = matching_messages
         .iter()
@@ -526,9 +570,9 @@ pub async fn summarize_tool_call(
 
     response.role = Role::User;
     response.created = matching_messages.last().unwrap().created;
-    response.metadata = MessageMetadata::agent_only();
+    response.metadata = MessageMetadata::agent_only().with_compaction_summary();
 
-    Ok(response.with_generated_id())
+    Ok((response.with_generated_id(), input_indices))
 }
 
 #[cfg(test)]
@@ -1018,6 +1062,14 @@ mod tests {
             turn_context("<turn-context>cwd /old/dir</turn-context>"),
             Message::assistant().with_text("working on it"),
             turn_context("<turn-context>cwd /new/dir</turn-context>"),
+            Message::user()
+                .with_text("agent-hidden secret")
+                .with_metadata(MessageMetadata::user_only()),
+            Message::user().with_content(MessageContent::Text(
+                TextContent::new("audience-hidden secret")
+                    .with_annotations(Annotations::default().with_audience(vec![Role::User])),
+            )),
+            Message::assistant().with_text("visible last response"),
         ]);
 
         let compacted = compact_messages(
@@ -1028,17 +1080,26 @@ mod tests {
             false,
         )
         .await
-        .unwrap()
-        .conversation;
+        .unwrap();
+
+        assert_eq!(compacted.input_indices, [0, 2, 6]);
+        assert_eq!(compacted.summary_index, conversation.messages().len());
+        assert!(compacted.conversation.messages()[compacted.summary_index].is_compaction_summary());
+        assert!(compacted.conversation.messages()[..compacted.summary_index]
+            .iter()
+            .all(|message| !message.is_agent_visible()));
 
         let system = provider.captured_system.lock().unwrap().clone().unwrap();
         assert!(system.contains("please refactor the parser"));
+        assert!(system.contains("visible last response"));
+        assert!(!system.contains("agent-hidden secret"));
+        assert!(!system.contains("audience-hidden secret"));
         assert!(
             !system.contains("/old/dir") && !system.contains("/new/dir"),
             "turn-context events must not reach the summarizer as dialogue"
         );
 
-        let carried = compacted.messages().last().unwrap();
+        let carried = compacted.conversation.messages().last().unwrap();
         assert!(
             carried.is_turn_context() && carried.as_concat_text().contains("/new/dir"),
             "the newest turn-context event must still be carried forward"
@@ -1052,6 +1113,14 @@ mod tests {
             Conversation::new_unvalidated([
                 Message::assistant()
                     .with_tool_request("tool_0", Ok(CallToolRequestParams::new("read_file"))),
+                Message::user()
+                    .with_tool_response(
+                        "tool_0",
+                        Ok(rmcp::model::CallToolResult::success(vec![
+                            ContentBlock::text("agent-hidden result"),
+                        ])),
+                    )
+                    .with_metadata(MessageMetadata::user_only()),
                 Message::user().with_tool_response(
                     "tool_0",
                     Ok(rmcp::model::CallToolResult::success(vec![
@@ -1061,9 +1130,17 @@ mod tests {
                         )),
                     ])),
                 ),
+                Message::assistant().with_text("unrelated later message"),
             ]);
 
-        let projected = agent_visible_tool_pair(&conversation, "tool_0").unwrap();
+        let selected_indices = tool_pair_indices(&conversation, "tool_0");
+        assert_eq!(selected_indices, [0, 1, 2]);
+        let selected = selected_indices
+            .iter()
+            .map(|&index| conversation.messages()[index].clone())
+            .collect::<Vec<_>>();
+        let (projected, inputs) = agent_visible_tool_pair(&selected, "tool_0").unwrap();
+        assert_eq!(inputs, [0, 2]);
         let formatted = projected
             .iter()
             .map(format_message_for_compacting)
@@ -1072,6 +1149,8 @@ mod tests {
 
         assert!(formatted.contains("visible result"));
         assert!(!formatted.contains("user-only secret"));
+        assert!(!formatted.contains("agent-hidden result"));
+        assert!(!formatted.contains("unrelated later message"));
 
         let user_only_conversation =
             Conversation::new_unvalidated([
@@ -1086,23 +1165,30 @@ mod tests {
                     ])),
                 ),
             ]);
-        let user_only_formatted = agent_visible_tool_pair(&user_only_conversation, "tool_1")
-            .unwrap()
-            .iter()
-            .map(format_message_for_compacting)
-            .collect::<Vec<_>>()
-            .join("\n");
+        let user_only_formatted =
+            agent_visible_tool_pair(user_only_conversation.messages(), "tool_1")
+                .unwrap()
+                .0
+                .iter()
+                .map(format_message_for_compacting)
+                .collect::<Vec<_>>()
+                .join("\n");
         assert!(!user_only_formatted.contains("user-only secret"));
 
-        summarize_tool_call(
+        let (summary, inputs) = summarize_tool_pair(
             &provider,
             &provider.config,
             "test-session-id",
-            &conversation,
+            &selected,
             "tool_0",
         )
         .await
         .unwrap();
+        assert_eq!(inputs, [0, 2]);
+        assert!(summary.is_compaction_summary());
+        assert!(summary.id.is_some());
+        assert_eq!(summary.role, Role::User);
+        assert_eq!(summary.created, selected[2].created);
     }
 
     #[tokio::test]

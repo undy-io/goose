@@ -10,13 +10,13 @@ use crate::agents::state_machine::ops_llm::{chat_span, record_chat_usage};
 use crate::agents::state_machine::proactive_compaction::proactive_compaction_tokens;
 use crate::agents::state_machine::{
     applied, messages_since_kickoff, not_applicable, trailing_error, yielded_with, Command,
-    ConversationEffect, Emitter, GooseEffect, Operation, OperationResult,
+    Emitter, GooseEffect, Operation, OperationResult,
 };
-use crate::context_mgmt::compact_messages;
+use crate::context_mgmt::{compact_messages, CompactionResult};
 use crate::conversation::message::{Message, MessageErrorKind, SystemNotificationType};
 use crate::conversation::Conversation;
 use crate::providers::base::Provider;
-use crate::session::Session;
+use crate::session::{CompactionKind, CompactionWrite, Session};
 use goose_providers::errors::ProviderError;
 use goose_providers::model::ModelConfig;
 
@@ -50,31 +50,52 @@ impl CompactionOperation {
     }
 
     fn command_error(
+        session: &Session,
         conversation: &Conversation,
         error: &anyhow::Error,
         emit: &Emitter,
     ) -> Result<OperationResult<GooseEffect>> {
-        let command = messages_since_kickoff(conversation)?
+        let kickoff = messages_since_kickoff(conversation)?;
+        let command = kickoff
             .first()
             .cloned()
             .ok_or_else(|| anyhow!("compact command conversation has no kickoff message"))?;
-        let message_id = command
-            .id
-            .clone()
-            .ok_or_else(|| anyhow!("Persisted slash command message has no id"))?;
+        let reference =
+            session.stored_message_references(conversation)?[conversation.len() - kickoff.len()];
         let command = command.with_visibility(true, false);
         let response = compaction_failure_message(error).with_visibility(true, false);
         emit.message(command);
         let response = emit.message(response);
         yielded_with([
-            ConversationEffect::SetMessageVisibility {
-                message_id,
+            GooseEffect::SetStoredMessageVisibility {
+                reference,
                 user_visible: true,
                 agent_visible: false,
-            }
-            .into(),
+            },
             response.into(),
         ])
+    }
+
+    fn effect(
+        result: CompactionResult,
+        original_references: Vec<i64>,
+        kind: CompactionKind,
+    ) -> GooseEffect {
+        let input_references = result
+            .input_indices
+            .iter()
+            .map(|&index| original_references[index])
+            .collect();
+        GooseEffect::CompactConversation {
+            write: CompactionWrite {
+                conversation: result.conversation,
+                original_references,
+                input_references,
+                summary_index: result.summary_index,
+                kind,
+            },
+            usage: Some(result.usage),
+        }
     }
 
     fn clear(conversation: &Conversation, emit: &Emitter) -> Result<OperationResult<GooseEffect>> {
@@ -101,6 +122,7 @@ impl CompactionOperation {
         conversation: &Conversation,
         emit: &Emitter,
     ) -> Result<OperationResult<GooseEffect>> {
+        let original_references = session.stored_message_references(conversation)?.to_vec();
         let span = chat_span(
             self.provider.as_ref(),
             &self.model_config,
@@ -120,12 +142,10 @@ impl CompactionOperation {
             Ok(result) => result,
             Err(error) => {
                 span.record("error.type", "compaction_error");
-                return Self::command_error(conversation, &error, emit);
+                return Self::command_error(session, conversation, &error, emit);
             }
         };
-        let compacted = result.conversation;
-        let usage = result.usage;
-        record_chat_usage(&span, &usage);
+        record_chat_usage(&span, &result.usage);
 
         let command = messages_since_kickoff(conversation)?
             .first()
@@ -138,10 +158,7 @@ impl CompactionOperation {
         emit.message(command);
         let response = emit.message(response);
         yielded_with([
-            GooseEffect::CompactConversation {
-                conversation: compacted,
-                usage: Some(usage),
-            },
+            Self::effect(result, original_references, CompactionKind::Manual),
             response.into(),
         ])
     }
@@ -204,6 +221,7 @@ impl Operation<Session, GooseEffect> for CompactionOperation {
             return not_applicable();
         }
 
+        let original_references = session.stored_message_references(conversation)?.to_vec();
         let conversation_with_hidden_error;
         let conversation = if reactive_context_error {
             let mut messages = conversation.messages().to_vec();
@@ -247,17 +265,20 @@ impl Operation<Session, GooseEffect> for CompactionOperation {
         .await
         {
             Ok(result) => {
-                let compacted = result.conversation;
-                let usage = result.usage;
-                record_chat_usage(&span, &usage);
+                record_chat_usage(&span, &result.usage);
                 emit.message(Message::assistant().with_system_notification(
                     SystemNotificationType::InlineMessage,
                     "Compaction complete",
                 ));
-                applied([GooseEffect::CompactConversation {
-                    conversation: compacted,
-                    usage: Some(usage),
-                }])
+                applied([Self::effect(
+                    result,
+                    original_references,
+                    if reactive_context_error {
+                        CompactionKind::Reactive
+                    } else {
+                        CompactionKind::Proactive
+                    },
+                )])
             }
             Err(e) => {
                 span.record("error.type", "compaction_error");

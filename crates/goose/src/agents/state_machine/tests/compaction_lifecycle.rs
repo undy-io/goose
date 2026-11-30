@@ -50,6 +50,31 @@ async fn proactive_and_manual_compaction_continue_with_replaced_usage() -> Resul
     compacted.assert_message(-1, Agent, "continued after compaction");
     compacted.assert_emitted("Performing auto-compaction");
     assert_eq!(compacted.history_replacements(), 1);
+    let summary = compacted
+        .conversation()
+        .iter()
+        .find(|m| m.is_compaction_summary())
+        .unwrap();
+    let lineage = summary
+        .metadata
+        .operation_note("compaction", "lineage")
+        .unwrap();
+    assert_eq!(lineage["kind"], "proactive");
+    let stored = pipeline
+        .session_manager
+        .read_stored_message(&compacted.session.id, lineage["summary"].as_str().unwrap())
+        .await?;
+    assert_eq!(stored.message.metadata, summary.metadata);
+    for reference in lineage["inputs"].as_array().unwrap() {
+        pipeline
+            .session_manager
+            .read_stored_message(&compacted.session.id, reference.as_str().unwrap())
+            .await?;
+    }
+    assert!(compacted.events.iter().any(|event| matches!(event,
+        crate::agents::AgentEvent::HistoryReplaced(history) if history.iter().any(|m|
+            m.metadata.operation_note("compaction", "lineage") == Some(lineage))
+    )));
     assert!(compacted
         .session
         .usage
@@ -63,6 +88,15 @@ async fn proactive_and_manual_compaction_continue_with_replaced_usage() -> Resul
     assert_eq!(replaced, stored);
     assert_eq!(first_manual.history_replacements(), 1);
     assert_eq!(second_manual.history_replacements(), 1);
+    assert_eq!(
+        first_manual
+            .conversation()
+            .iter()
+            .filter_map(|m| m.metadata.operation_note("compaction", "lineage"))
+            .next_back()
+            .unwrap()["kind"],
+        "manual"
+    );
 
     let commands = second_manual
         .conversation()
@@ -183,11 +217,25 @@ async fn a_failed_compact_command_reports_the_error_and_keeps_working() -> Resul
     let (pipeline, api) = test_pipeline().await?;
     api.on("do some work").reply("worked");
     api.on(SUMMARIZE_HISTORY).server_error("summarizer offline");
-    pipeline.run(["do some work"]).await?;
+    let initial = pipeline.run(["do some work"]).await?;
+    let duplicate_id = initial.conversation().messages()[0].id.clone().unwrap();
 
-    let failed = pipeline.run(["/compact"]).await?;
+    let failed = pipeline
+        .run_message(Message::user().with_id(duplicate_id).with_text("/compact"))
+        .await?;
     assert_eq!(failed.history_replacements(), 0);
     failed.assert_message(-1, Error, "summarizer offline");
+    assert!(failed.conversation().messages()[0].is_agent_visible());
+    assert!(!failed
+        .conversation()
+        .iter()
+        .find(|m| m.as_concat_text() == "/compact")
+        .unwrap()
+        .is_agent_visible());
+    assert!(failed
+        .conversation()
+        .iter()
+        .all(|m| m.metadata.operation_note("compaction", "lineage").is_none()));
     assert!(failed
         .conversation()
         .messages()
@@ -456,12 +504,17 @@ async fn parallel_and_failed_tool_pairs_are_compacted_as_complete_messages() -> 
     api.on("carry on").reply("done");
 
     pipeline
-        .seed([Message::user().with_text("old work")])
+        .seed([
+            Message::user().with_text("old work"),
+            Message::assistant()
+                .with_id("reused")
+                .with_text("unrelated alias"),
+        ])
         .await?;
     for n in 0..pairs {
         let ids = [format!("call_{n}a"), format!("call_{n}b")];
-        let mut request = Message::assistant();
-        let mut response = Message::user();
+        let mut request = Message::assistant().with_id("reused");
+        let mut response = Message::user().with_id("reused");
         for id in &ids {
             request = request.with_tool_request(
                 id.clone(),
@@ -477,11 +530,62 @@ async fn parallel_and_failed_tool_pairs_are_compacted_as_complete_messages() -> 
         pipeline.seed([request, response]).await?;
     }
 
-    let result = pipeline.run(["carry on"]).await?;
-    result.assert_message(-1, Agent, "done");
+    let references = pipeline.session().await?.stored_message_references.unwrap();
+    for reference in &references[2..4] {
+        sqlx::query("UPDATE messages SET message_id = NULL WHERE session_id = ? AND id = ?")
+            .bind(&pipeline.session_id)
+            .bind(reference)
+            .execute(pipeline.session_manager.storage().pool().await?)
+            .await?;
+    }
+    let before = pipeline.session().await?.conversation.unwrap();
+    pipeline
+        .send(&Message::user().with_text("carry on"))
+        .await?;
+    let events = pipeline::run_machine(&pipeline).await?;
+    assert!(!events
+        .iter()
+        .any(|event| matches!(event, crate::agents::AgentEvent::HistoryReplaced(_))));
+    let session = pipeline.session().await?;
+    let persisted = session.conversation.as_ref().unwrap();
+    assert_eq!(persisted.last().unwrap().as_concat_text(), "done");
     assert_eq!(api.call_count(), summarized_messages + 1);
 
-    let persisted = result.conversation();
+    assert!(persisted.messages()[1].is_agent_visible());
+    for (index, original) in before.iter().enumerate() {
+        assert_eq!(persisted.messages()[index].id, original.id);
+        assert_eq!(persisted.messages()[index].content, original.content);
+        if index >= 2 {
+            assert_eq!(
+                persisted.messages()[index].is_agent_visible(),
+                (index - 2) / 2 >= summarized_messages
+            );
+        }
+    }
+    for (group, summary) in persisted
+        .iter()
+        .filter(|m| m.as_concat_text() == "pair summary")
+        .enumerate()
+    {
+        assert!(summary.is_compaction_summary());
+        let lineage = summary
+            .metadata
+            .operation_note("compaction", "lineage")
+            .unwrap();
+        assert_eq!(lineage["kind"], "toolPair");
+        assert_eq!(
+            lineage["inputs"],
+            serde_json::json!(references[2 + group * 2..4 + group * 2]
+                .iter()
+                .map(i64::to_string)
+                .collect::<Vec<_>>())
+        );
+        let stored = pipeline
+            .session_manager
+            .read_stored_message(&pipeline.session_id, lineage["summary"].as_str().unwrap())
+            .await?;
+        assert_eq!(stored.message, *summary);
+    }
     assert_eq!(
         persisted
             .messages()
@@ -526,6 +630,107 @@ async fn parallel_and_failed_tool_pairs_are_compacted_as_complete_messages() -> 
         assert_eq!(paired_visibility, Some(message.is_agent_visible()));
     }
 
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_a_later_pair_preserves_the_completed_group_once() -> Result<()> {
+    use super::dummy_api::ResponseGate;
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+
+    struct Release(ResponseGate, CancellationToken);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.1.cancel();
+            self.0.release();
+        }
+    }
+    let (pipeline, api) = test_pipeline().await?;
+    let cutoff = compute_tool_call_cutoff(pipeline.context_limit(), pipeline::COMPACTION_THRESHOLD);
+    let mut kickoff = Message::user().with_text("old work");
+    kickoff.created = 1;
+    pipeline.seed([kickoff]).await?;
+    for n in 0..cutoff + TOOLCALL_SUMMARIZATION_BATCH_SIZE + 1 {
+        let id = format!("call_{n}");
+        let mut request =
+            Message::assistant().with_tool_request(id.clone(), Ok(CallToolRequestParams::new(ADD)));
+        request.created = 2 + n as i64;
+        let mut response = Message::user().with_tool_response(
+            id,
+            Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+                "group-{n}-response"
+            ))])),
+        );
+        response.created = request.created;
+        pipeline.seed([request, response]).await?;
+    }
+    let mut newer = Message::user().with_text("newer history");
+    newer.created += 1000;
+    let latest = newer.created;
+    pipeline.seed([newer]).await?;
+    let before = pipeline.session().await?;
+    let references = before.stored_message_references.as_ref().unwrap();
+    api.on_system(SUMMARIZE_TOOL_PAIR)
+        .reply("completed first group");
+    let gate = api
+        .on("group-1-response")
+        .hold_reply("interrupted second group");
+    let cancel = CancellationToken::new();
+    let _release = Release(gate.clone(), cancel.clone());
+    let cancel_second = async {
+        gate.entered().await;
+        cancel.cancel();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(
+            pipeline.run_with_cancel("carry on", cancel.clone()),
+            cancel_second
+        )
+    })
+    .await?;
+    let result = result?;
+    // Keep the second native response blocked until cancellation finalization settles.
+    gate.release();
+    assert_eq!(api.call_count(), 2);
+    assert_eq!(pipeline.calculator_total(), 0);
+    assert_eq!(result.history_replacements(), 0);
+    let summary = result
+        .conversation()
+        .iter()
+        .find(|m| m.is_compaction_summary())
+        .unwrap();
+    assert_eq!(summary.as_concat_text(), "completed first group");
+    assert_eq!(summary.created, latest);
+    let lineage = summary
+        .metadata
+        .operation_note("compaction", "lineage")
+        .unwrap();
+    assert_eq!(lineage["kind"], "toolPair");
+    assert_eq!(
+        lineage["inputs"],
+        serde_json::json!(references[1..3]
+            .iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>())
+    );
+    for (index, original) in before.conversation.as_ref().unwrap().iter().enumerate() {
+        let actual = &result.conversation().messages()[index];
+        assert_eq!(actual.content, original.content);
+        assert_eq!(actual.is_agent_visible(), !matches!(index, 1 | 2));
+    }
+    let resumed = pipeline.resume_cancelled().await?;
+    let summaries = resumed
+        .conversation()
+        .iter()
+        .filter(|m| m.is_compaction_summary())
+        .collect::<Vec<_>>();
+    assert_eq!(summaries, vec![summary]);
+    assert_eq!(api.call_count(), 2);
+    assert!(!resumed
+        .conversation()
+        .iter()
+        .any(|m| m.as_concat_text() == "interrupted second group"));
     Ok(())
 }
 

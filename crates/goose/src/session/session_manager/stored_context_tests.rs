@@ -1,4 +1,5 @@
 use super::*;
+use crate::session::{CompactionKind, CompactionWrite};
 use tempfile::TempDir;
 
 async fn session(sm: &SessionManager) -> String {
@@ -160,6 +161,12 @@ async fn pagination_uses_order_and_decodes_only_the_returned_rows() {
             .await
             .unwrap();
     }
+    assert!(sm
+        .get_session(&id, false)
+        .await
+        .unwrap()
+        .stored_message_references
+        .is_none());
     let initial = sm.list_stored_messages(&id, None, 100).await.unwrap();
     let references: Vec<_> = initial
         .messages
@@ -236,12 +243,27 @@ async fn pagination_uses_order_and_decodes_only_the_returned_rows() {
         .to_string()
         .contains(&format!("occurrence {}", references[2])));
     assert!(!error.to_string().contains(private_body));
-    let conversation = sm
-        .get_session(&id, true)
-        .await
+    let loaded = sm.get_session(&id, true).await.unwrap();
+    let conversation = loaded.conversation.as_ref().unwrap();
+    assert_eq!(
+        loaded.stored_message_references(conversation).unwrap(),
+        references
+            .iter()
+            .take(2)
+            .rev()
+            .chain(references.iter().skip(3))
+            .map(|r| r.parse::<i64>().unwrap())
+            .collect::<Vec<_>>()
+    );
+    assert!(serde_json::to_value(&loaded)
         .unwrap()
-        .conversation
-        .unwrap();
+        .get("stored_message_references")
+        .is_none());
+    assert!(loaded
+        .clone()
+        .without_messages()
+        .stored_message_references
+        .is_none());
     assert_eq!(
         conversation
             .messages()
@@ -329,9 +351,16 @@ async fn replacement_and_compaction_preserve_vector_and_tail_order() {
     first.metadata.agent_visible = false;
     let mut summary = Message::assistant().with_id("summary").with_text("summary");
     summary.created = 1;
-    sm.save_compacted_conversation(
+    let loaded = sm.get_session(&id, true).await.unwrap();
+    sm.save_compaction(
         &id,
-        &Conversation::new_unvalidated(vec![first, second, summary]),
+        &mut CompactionWrite {
+            conversation: Conversation::new_unvalidated(vec![first, second, summary]),
+            original_references: loaded.stored_message_references.unwrap(),
+            input_references: Vec::new(),
+            summary_index: 2,
+            kind: CompactionKind::Manual,
+        },
     )
     .await
     .unwrap();
@@ -356,4 +385,236 @@ async fn replacement_and_compaction_preserve_vector_and_tail_order() {
     sm.truncate_conversation(&id, 150).await.unwrap();
     let truncated = sm.list_stored_messages(&id, None, 100).await.unwrap();
     assert_eq!(texts(&truncated), ["second", "summary"]);
+}
+
+#[tokio::test]
+async fn compaction_targets_occurrences_and_commits_lineage_atomically() {
+    let dir = TempDir::new().unwrap();
+    let sm = SessionManager::new(dir.path().into());
+    let id = session(&sm).await;
+    let other = session(&sm).await;
+    for text in ["first", "second", "third"] {
+        let mut message = Message::user().with_id("duplicate").with_text(text);
+        message
+            .metadata
+            .set_operation_note("test", "retained", serde_json::json!(text));
+        sm.add_message(&id, &message).await.unwrap();
+    }
+    sm.add_message(&other, &Message::user().with_text("other"))
+        .await
+        .unwrap();
+    let pool = sm.storage.pool().await.unwrap();
+    sqlx::query("UPDATE messages SET message_order = -id, message_id = CASE WHEN id % 2 = 0 THEN NULL ELSE message_id END WHERE session_id = ?")
+        .bind(&id).execute(pool).await.unwrap();
+    let loaded = sm.get_session(&id, true).await.unwrap();
+    let references = loaded.stored_message_references.clone().unwrap();
+    let before = sm.list_stored_messages(&id, None, 100).await.unwrap();
+    let mut conversation = loaded.conversation.unwrap();
+    for message in conversation.messages_mut() {
+        message.metadata.agent_visible = false;
+    }
+    let mut summary = Message::assistant()
+        .with_id("duplicate")
+        .with_text("summary");
+    summary.created = 1;
+    conversation.messages_mut().push(summary);
+    let mut write = CompactionWrite {
+        conversation,
+        original_references: references.clone(),
+        input_references: vec![references[1]],
+        summary_index: 3,
+        kind: CompactionKind::Reactive,
+    };
+    sm.add_message(&id, &Message::user().with_text("concurrent append"))
+        .await
+        .unwrap();
+    let other_ref = sm
+        .get_session(&other, true)
+        .await
+        .unwrap()
+        .stored_message_references
+        .unwrap()[0];
+    let mut missing = write.clone();
+    missing.original_references[1] = other_ref;
+    assert!(sm.save_compaction(&id, &mut missing).await.is_err());
+    assert!(sm
+        .list_stored_messages(&id, None, 100)
+        .await
+        .unwrap()
+        .messages
+        .iter()
+        .all(|m| m.message.metadata.agent_visible));
+    sqlx::query("CREATE TRIGGER refuse_summary BEFORE INSERT ON messages WHEN NEW.content_json LIKE '%summary%' BEGIN SELECT RAISE(FAIL, 'owned summary failure'); END")
+        .execute(pool).await.unwrap();
+    let error = sm.save_compaction(&id, &mut write).await.unwrap_err();
+    assert!(error.to_string().contains("owned summary failure"));
+    assert!(write.conversation.messages()[3]
+        .metadata
+        .operation_note("compaction", "lineage")
+        .is_none());
+    assert!(sm
+        .list_stored_messages(&id, None, 100)
+        .await
+        .unwrap()
+        .messages
+        .iter()
+        .all(|m| m.message.metadata.agent_visible));
+    sqlx::query("DROP TRIGGER refuse_summary")
+        .execute(pool)
+        .await
+        .unwrap();
+    sm.save_compaction(&id, &mut write).await.unwrap();
+    let after = sm.list_stored_messages(&id, None, 100).await.unwrap();
+    for (stored, original) in after.messages.iter().zip(&before.messages) {
+        assert_eq!(stored.reference, original.reference);
+        assert_eq!(stored.message.id, original.message.id);
+        assert_eq!(stored.message.content, original.message.content);
+        assert_eq!(stored.message.created, original.message.created);
+        let mut expected = original.message.metadata.clone();
+        expected.agent_visible = false;
+        assert_eq!(stored.message.metadata, expected);
+    }
+    assert_eq!(
+        after.messages[3].message.as_concat_text(),
+        "concurrent append"
+    );
+    assert!(after.messages[3].message.metadata.agent_visible);
+    let stored_summary = &after.messages[4];
+    assert!(!references.contains(&stored_summary.reference.parse().unwrap()));
+    assert_eq!(stored_summary.message.id.as_deref(), Some("duplicate"));
+    assert_eq!(stored_summary.message.created, 1);
+    assert_eq!(
+        stored_summary.message.metadata,
+        write.conversation.messages()[3].metadata
+    );
+    assert_eq!(
+        stored_summary
+            .message
+            .metadata
+            .operation_note("compaction", "lineage"),
+        Some(&serde_json::json!({
+            "kind": "reactive", "inputs": [references[1].to_string()], "summary": stored_summary.reference,
+        }))
+    );
+    sm.set_stored_message_visibility(&id, references[0], false, false)
+        .await
+        .unwrap();
+    let visible = sm.list_stored_messages(&id, None, 100).await.unwrap();
+    assert!(!visible.messages[0].message.metadata.user_visible);
+    assert!(visible.messages[1].message.metadata.user_visible);
+    assert!(sm
+        .set_stored_message_visibility(&other, references[0], false, false)
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn destructive_replacement_retires_only_compaction_lineage() {
+    let dir = TempDir::new().unwrap();
+    let sm = SessionManager::new(dir.path().into());
+    for operation in ["replace", "copy", "import"] {
+        let id = session(&sm).await;
+        let mut summary = Message::assistant().with_text("summary");
+        summary.metadata.compaction_summary = true;
+        summary.metadata.set_operation_note(
+            "compaction",
+            "lineage",
+            serde_json::json!({"inputs": ["7"], "summary": "8"}),
+        );
+        summary
+            .metadata
+            .set_operation_note("compaction", "other", serde_json::json!("keep"));
+        summary
+            .metadata
+            .set_operation_note("test", "other", serde_json::json!("also keep"));
+        sm.add_message(&id, &summary).await.unwrap();
+        let target = match operation {
+            "copy" => sm.copy_session(&id, "copy".into()).await.unwrap().id,
+            "import" => {
+                sm.import_session(&sm.export_session(&id).await.unwrap(), None)
+                    .await
+                    .unwrap()
+                    .id
+            }
+            _ => {
+                sm.replace_conversation(&id, &Conversation::new_unvalidated(vec![summary.clone()]))
+                    .await
+                    .unwrap();
+                id
+            }
+        };
+        let stored = sm.get_session(&target, true).await.unwrap();
+        let result = &stored.conversation.unwrap().messages()[0].clone();
+        clear_compaction_lineage(&mut summary.metadata);
+        assert_eq!(result.metadata, summary.metadata);
+        assert_eq!(result.content, summary.content);
+    }
+    let mut metadata = MessageMetadata::default();
+    metadata.set_operation_note("compaction", "lineage", serde_json::json!({}));
+    clear_compaction_lineage(&mut metadata);
+    clear_compaction_lineage(&mut metadata);
+    assert_eq!(metadata, MessageMetadata::default());
+}
+
+#[tokio::test]
+async fn tool_pair_compaction_preserves_metadata_and_clamps_to_newer_history() {
+    let dir = TempDir::new().unwrap();
+    let sm = SessionManager::new(dir.path().into());
+    let id = session(&sm).await;
+    let mut original = Message::assistant().with_text("old tool output");
+    original.created = 20;
+    sm.add_message(&id, &original).await.unwrap();
+    let loaded = sm.get_session(&id, true).await.unwrap();
+    let reference = loaded.stored_message_references.unwrap()[0];
+    let mut newer = Message::user().with_text("newer history");
+    newer.created = 200;
+    sm.add_message(&id, &newer).await.unwrap();
+    let mut retained = MessageMetadata::default();
+    retained.set_operation_note("llm", "advertised_tools", serde_json::json!(["keep"]));
+    retained.set_operation_note("test", "concurrent", serde_json::json!(true));
+    sqlx::query("UPDATE messages SET metadata_json = ? WHERE id = ?")
+        .bind(serde_json::to_string(&retained).unwrap())
+        .bind(reference)
+        .execute(sm.storage.pool().await.unwrap())
+        .await
+        .unwrap();
+    original.metadata.agent_visible = false;
+    let mut summary = Message::assistant()
+        .with_text("pair summary")
+        .with_visibility(false, true);
+    summary.created = 1;
+    summary.metadata.compaction_summary = true;
+    let mut write = CompactionWrite {
+        conversation: Conversation::new_unvalidated(vec![original, summary]),
+        original_references: vec![reference],
+        input_references: vec![reference],
+        summary_index: 1,
+        kind: CompactionKind::ToolPair,
+    };
+    sm.save_compaction(&id, &mut write).await.unwrap();
+    let after = sm.list_stored_messages(&id, None, 100).await.unwrap();
+    retained.agent_visible = false;
+    assert_eq!(after.messages[0].message.metadata, retained);
+    assert_eq!(after.messages[0].message.created, 20);
+    assert_eq!(after.messages[1].message.created, 200);
+    let stored = &after.messages[2];
+    assert_eq!(stored.message.created, 200);
+    assert!(stored.message.metadata.compaction_summary);
+    assert_eq!(
+        stored.message.metadata,
+        write.conversation.messages()[1].metadata
+    );
+    assert_eq!(
+        stored.message.created,
+        write.conversation.messages()[1].created
+    );
+    assert_eq!(
+        stored
+            .message
+            .metadata
+            .operation_note("compaction", "lineage"),
+        Some(&serde_json::json!({
+            "kind": "toolPair", "inputs": [reference.to_string()], "summary": stored.reference,
+        }))
+    );
 }

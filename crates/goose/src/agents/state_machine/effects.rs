@@ -2,15 +2,21 @@ use crate::conversation::message::Message;
 use crate::conversation::Conversation;
 use crate::providers::base::ProviderUsage;
 use crate::recipe::Recipe;
-use crate::session::ExtensionState;
+use crate::session::{CompactionWrite, ExtensionState};
 use anyhow::Result;
 use goose_agent::operation::{ConversationEffect, MachineEffect};
 
 pub enum GooseEffect {
     Conversation(ConversationEffect),
     CompactConversation {
-        conversation: Conversation,
+        write: CompactionWrite,
         usage: Option<ProviderUsage>,
+    },
+    CompactToolPair(CompactionWrite),
+    SetStoredMessageVisibility {
+        reference: i64,
+        user_visible: bool,
+        agent_visible: bool,
     },
     SetRecipe(Box<Option<Recipe>>),
     SetExtensionState {
@@ -35,8 +41,11 @@ impl MachineEffect for GooseEffect {
     fn ensure_message_ids(&mut self) {
         match self {
             GooseEffect::Conversation(effect) => effect.ensure_message_ids(),
-            GooseEffect::CompactConversation { conversation, .. } => {
-                for message in conversation.messages_mut() {
+            GooseEffect::CompactConversation { write, .. }
+            | GooseEffect::CompactToolPair(write) => {
+                for message in
+                    &mut write.conversation.messages_mut()[write.original_references.len()..]
+                {
                     if message.id.is_none() {
                         message.id = Some(format!("msg_{}", uuid::Uuid::new_v4()));
                     }

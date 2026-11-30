@@ -27,6 +27,13 @@ pub struct Summary {
     pub usage: ProviderUsage,
 }
 
+#[derive(Debug)]
+pub struct SummaryWithInputs {
+    pub summary: Summary,
+    /// Positions in the supplied messages retained by the successful attempt.
+    pub input_indices: Vec<usize>,
+}
+
 fn has_tool_response(msg: &Message) -> bool {
     msg.content
         .iter()
@@ -35,9 +42,9 @@ fn has_tool_response(msg: &Message) -> bool {
 
 /// Drops tool responses from the middle outwards, where context is least
 /// likely to matter, to fit an oversized history into the summarizer.
-fn filter_tool_responses(messages: &[Message], remove_percent: u32) -> Vec<&Message> {
+fn filter_tool_responses(messages: &[Message], remove_percent: u32) -> Vec<(usize, &Message)> {
     if remove_percent == 0 {
-        return messages.iter().collect();
+        return messages.iter().enumerate().collect();
     }
 
     let tool_indices: Vec<usize> = messages
@@ -48,7 +55,7 @@ fn filter_tool_responses(messages: &[Message], remove_percent: u32) -> Vec<&Mess
         .collect();
 
     if tool_indices.is_empty() {
-        return messages.iter().collect();
+        return messages.iter().enumerate().collect();
     }
 
     let num_to_remove = ((tool_indices.len() * remove_percent as usize) / 100).max(1);
@@ -70,7 +77,6 @@ fn filter_tool_responses(messages: &[Message], remove_percent: u32) -> Vec<&Mess
         .iter()
         .enumerate()
         .filter(|(i, _)| !indices_to_remove.contains(i))
-        .map(|(_, msg)| msg)
         .collect()
 }
 
@@ -127,6 +133,18 @@ pub async fn summarize(
     templates: &Templates,
     messages: &[Message],
 ) -> Result<Summary> {
+    Ok(summarize_with_inputs(model, estimator, templates, messages)
+        .await?
+        .summary)
+}
+
+/// Like [`summarize`], retaining the positions actually used after any retries.
+pub async fn summarize_with_inputs(
+    model: &dyn CompactionModel,
+    estimator: Option<&dyn TokenEstimator>,
+    templates: &Templates,
+    messages: &[Message],
+) -> Result<SummaryWithInputs> {
     let request = vec![Message::user().with_text(SUMMARIZE_REQUEST_TEXT)];
     let has_tool_responses = messages.iter().any(has_tool_response);
 
@@ -135,7 +153,7 @@ pub async fn summarize(
         let context = SummarizeContext {
             messages: filtered
                 .iter()
-                .map(|&msg| format_message_for_compacting(msg))
+                .map(|(_, msg)| format_message_for_compacting(msg))
                 .collect::<Vec<_>>()
                 .join("\n"),
         };
@@ -155,9 +173,12 @@ pub async fn summarize(
 
                 apply_structured_summary(&mut response, &templates.summary);
 
-                return Ok(Summary {
-                    message: response,
-                    usage,
+                return Ok(SummaryWithInputs {
+                    summary: Summary {
+                        message: response,
+                        usage,
+                    },
+                    input_indices: filtered.iter().map(|(index, _)| *index).collect(),
                 });
             }
             Err(ProviderError::ContextLengthExceeded(_)) if !has_tool_responses => {
@@ -218,6 +239,59 @@ mod tests {
                 "Prompt exceeds context limit".to_string(),
             ))
         }
+    }
+
+    #[tokio::test]
+    async fn successful_retry_reports_only_its_original_input_indices() {
+        struct RetryModel(std::sync::Mutex<Vec<String>>);
+
+        #[async_trait]
+        impl CompactionModel for RetryModel {
+            async fn complete(
+                &self,
+                system: &str,
+                _messages: &[Message],
+            ) -> Result<(Message, ProviderUsage), ProviderError> {
+                let mut attempts = self.0.lock().unwrap();
+                attempts.push(system.to_owned());
+                if attempts.len() == 1 {
+                    return Err(ProviderError::ContextLengthExceeded("retry".to_owned()));
+                }
+                Ok((
+                    Message::assistant().with_text("summary"),
+                    ProviderUsage::new("test".to_owned(), Default::default()),
+                ))
+            }
+        }
+
+        let tool_response = |id, text| {
+            Message::user().with_tool_response(
+                id,
+                Ok(CallToolResult::success(vec![
+                    rmcp::model::ContentBlock::text(text),
+                ])),
+            )
+        };
+        let messages = vec![
+            Message::user().with_text("start"),
+            tool_response("first", "first-result"),
+            tool_response("second", "second-result"),
+            Message::assistant().with_text("end"),
+        ];
+        let model = RetryModel(std::sync::Mutex::new(Vec::new()));
+        let result = summarize_with_inputs(&model, None, &Templates::default(), &messages)
+            .await
+            .unwrap();
+
+        assert_eq!(result.input_indices, [0, 2, 3]);
+        assert_eq!(result.summary.message.role, Role::User);
+        assert_eq!(result.summary.message.as_concat_text(), "summary");
+        let attempts = model.0.lock().unwrap();
+        assert_eq!(attempts.len(), 2);
+        assert!(attempts[0].contains("first-result"));
+        assert!(attempts[0].contains("second-result"));
+        assert!(!attempts[1].contains("first-result"));
+        assert!(attempts[1].contains("second-result"));
     }
 
     #[tokio::test]

@@ -767,6 +767,29 @@ marker and legacy continuation patterns; it provides no compaction lineage or
 execution-state inference.
 The limit bounds occurrences, not response bytes.
 
+Compaction records `metadata.operations.compaction.lineage` on the new summary.
+Its `kind` is `proactive`, `reactive`, `manual` or `toolPair`; `inputs`
+contains the ordered occurrence references projected into the successful
+summarizer attempt, and `summary` identifies the inserted summary occurrence.
+Inputs follow native visibility and audience projection. Whole-history compaction
+also excludes turn-context messages and tool responses removed on retries.
+The note does not freeze source contents or record failed attempts. Selected
+native-message reads expose it; body-free listings remain unchanged.
+Copies, imports and destructive replacement remove lineage while retaining
+summary content, recognition markers and unrelated notes. In-place archived
+summaries keep their notes. Usage recording and context estimation remain
+separate from the atomic visibility/output/lineage write. Tool-pair summaries use
+the same recognition flag; the stored-context inspection interface is unchanged.
+Each completed pair group commits atomically, with the native append timestamp
+clamp. Cancelling a later group preserves buffered completed groups; failed or
+interrupted groups create no note. Earlier commits survive a later effect's
+failure. Pair compaction
+adds no usage record, history replacement or live-message notification.
+
+When tool-pair summarization is enabled, the context report groups pair summaries
+under "Conversation summary". With multiple summary messages, it shows per-message
+entries instead of a section breakdown.
+
 References are decimal storage-row identities scoped to the selected session.
 They survive append, in-place updates and reopening the same database. Deletion
 or destructive replacement invalidates them; they are not portable between

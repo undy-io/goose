@@ -8,14 +8,14 @@ use tracing_futures::Instrument;
 
 use crate::agents::state_machine::ops_llm::chat_span;
 use crate::agents::state_machine::{
-    applied, messages_since_kickoff, not_applicable, ConversationEffect, Emitter, GooseEffect,
-    Operation, OperationResult,
+    applied, messages_since_kickoff, not_applicable, Emitter, GooseEffect, Operation,
+    OperationResult,
 };
-use crate::context_mgmt::{summarize_tool_call, tool_ids_to_summarize};
+use crate::context_mgmt::{summarize_tool_pair, tool_ids_to_summarize, tool_pair_indices};
 use crate::conversation::message::MessageContent;
 use crate::conversation::Conversation;
 use crate::providers::base::Provider;
-use crate::session::Session;
+use crate::session::{CompactionKind, CompactionWrite, Session};
 use goose_providers::model::ModelConfig;
 
 pub struct ToolPairCompactionOperation {
@@ -81,19 +81,13 @@ impl Operation<Session, GooseEffect> for ToolPairCompactionOperation {
         if tool_ids.is_empty() {
             return not_applicable();
         }
-        let mut hidden_messages: std::collections::HashSet<String> = Default::default();
+        let references = session.stored_message_references(conversation)?;
+        let mut hidden_messages: std::collections::HashSet<i64> = Default::default();
         for tool_id in tool_ids {
-            let pair: Vec<_> = conversation
-                .messages()
+            let positions = tool_pair_indices(conversation, &tool_id);
+            let pair: Vec<_> = positions
                 .iter()
-                .filter(|message| {
-                    message.id.is_some()
-                        && message.content.iter().any(|content| match content {
-                            MessageContent::ToolRequest(request) => request.id == tool_id,
-                            MessageContent::ToolResponse(response) => response.id == tool_id,
-                            _ => false,
-                        })
-                })
+                .map(|&index| conversation.messages()[index].clone())
                 .collect();
             if pair.len() != 2 {
                 tracing::warn!(
@@ -108,12 +102,10 @@ impl Operation<Session, GooseEffect> for ToolPairCompactionOperation {
             // Hiding is per message, so the pair is summarized as a group: the
             // summary formats both messages wholesale, covering every sibling
             // call — which then must not be summarized (or hidden) again.
-            if pair.iter().any(|message| {
-                message
-                    .id
-                    .as_ref()
-                    .is_some_and(|id| hidden_messages.contains(id))
-            }) {
+            if positions
+                .iter()
+                .any(|&index| hidden_messages.contains(&references[index]))
+            {
                 continue;
             }
             let request_ids: std::collections::HashSet<&str> = pair
@@ -137,11 +129,11 @@ impl Operation<Session, GooseEffect> for ToolPairCompactionOperation {
                 &session.id,
                 "tool_pair_compaction",
             );
-            let summary = match summarize_tool_call(
+            let (summary, input_indices) = match summarize_tool_pair(
                 self.provider.as_ref(),
                 &self.model_config,
                 &session.id,
-                conversation,
+                &pair,
                 &tool_id,
             )
             .instrument(span.clone())
@@ -155,22 +147,31 @@ impl Operation<Session, GooseEffect> for ToolPairCompactionOperation {
                 }
             };
 
-            let mut effects = self.output.lock().unwrap();
-            for message in pair {
-                let Some(message_id) = message.id.clone() else {
-                    continue;
-                };
-                hidden_messages.insert(message_id.clone());
-                effects.push(
-                    ConversationEffect::SetMessageVisibility {
-                        message_id,
-                        user_visible: message.is_user_visible(),
-                        agent_visible: false,
-                    }
-                    .into(),
-                );
+            // Keep completed groups self-contained before another await. Native
+            // cancellation finalization persists this buffer without reselecting.
+            let original_references: Vec<_> =
+                positions.iter().map(|&index| references[index]).collect();
+            let input_references = input_indices
+                .iter()
+                .map(|&index| original_references[index])
+                .collect();
+            hidden_messages.extend(&original_references);
+            let mut messages = pair;
+            for message in &mut messages {
+                message.metadata.agent_visible = false;
             }
-            effects.push(summary.into());
+            let summary_index = messages.len();
+            messages.push(summary);
+            self.output
+                .lock()
+                .unwrap()
+                .push(GooseEffect::CompactToolPair(CompactionWrite {
+                    conversation: Conversation::new_unvalidated(messages),
+                    original_references,
+                    input_references,
+                    summary_index,
+                    kind: CompactionKind::ToolPair,
+                }));
         }
 
         let effects = self.take_output();

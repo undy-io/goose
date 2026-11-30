@@ -12,6 +12,7 @@ use crate::agents::AgentEvent;
 use crate::conversation::message::{ActionRequiredData, Message, MessageContent};
 use crate::conversation::Conversation;
 use crate::hooks::HookManager;
+use crate::session::compaction::clear_compaction_lineage;
 use crate::session::{Session, SessionManager};
 use goose_agent::machine::{EffectHandler, EffectUsage, MachineSession, SessionLoader};
 use goose_agent::operation::{
@@ -77,6 +78,9 @@ impl EffectHandler<Session, GooseEffect> for SessionManager {
                 GooseEffect::Conversation(ConversationEffect::ReplaceConversation(
                     conversation,
                 )) => {
+                    for message in conversation.messages_mut() {
+                        clear_compaction_lineage(&mut message.metadata);
+                    }
                     self.replace_conversation(&session.id, conversation).await?;
                     self.update(&session.id)
                         .usage(usage::estimate_context(conversation).await?)
@@ -84,18 +88,33 @@ impl EffectHandler<Session, GooseEffect> for SessionManager {
                         .await?;
                 }
                 GooseEffect::CompactConversation {
-                    conversation,
+                    write,
                     usage: replacement_usage,
                 } => {
                     if let Some(provider_usage) = replacement_usage {
                         usage::record(self, session, provider_usage, true).await?;
                     }
-                    self.save_compacted_conversation(&session.id, conversation)
-                        .await?;
+                    self.save_compaction(&session.id, write).await?;
                     self.update(&session.id)
-                        .usage(usage::estimate_context(conversation).await?)
+                        .usage(usage::estimate_context(&write.conversation).await?)
                         .apply()
                         .await?;
+                }
+                GooseEffect::CompactToolPair(write) => {
+                    self.save_compaction(&session.id, write).await?;
+                }
+                GooseEffect::SetStoredMessageVisibility {
+                    reference,
+                    user_visible,
+                    agent_visible,
+                } => {
+                    self.set_stored_message_visibility(
+                        &session.id,
+                        *reference,
+                        *user_visible,
+                        *agent_visible,
+                    )
+                    .await?;
                 }
                 GooseEffect::Conversation(ConversationEffect::PatchToolRequestMeta {
                     tool_call_id,
@@ -170,10 +189,15 @@ impl EffectHandler<Session, GooseEffect> for SessionManager {
                 }
                 GooseEffect::Conversation(ConversationEffect::ReplaceConversation(
                     conversation,
-                ))
-                | GooseEffect::CompactConversation { conversation, .. } => {
+                )) => {
                     emit.emit(AgentEvent::HistoryReplaced(replaced_history(
                         conversation,
+                        &effects[index + 1..],
+                    )));
+                }
+                GooseEffect::CompactConversation { write, .. } => {
+                    emit.emit(AgentEvent::HistoryReplaced(replaced_history(
+                        &write.conversation,
                         &effects[index + 1..],
                     )));
                 }
@@ -477,8 +501,16 @@ mod tests {
                 .with_text("summary")
                 .agent_only(),
         );
+        let references = snapshot.stored_message_references.unwrap();
+        let mut write = crate::session::CompactionWrite {
+            summary_index: compacted.len() - 1,
+            conversation: compacted,
+            input_references: references.clone(),
+            original_references: references,
+            kind: crate::session::CompactionKind::Proactive,
+        };
         manager
-            .save_compacted_conversation(&session.id, &compacted)
+            .save_compaction(&session.id, &mut write)
             .await
             .unwrap();
 

@@ -1,4 +1,5 @@
 mod chat_history_search;
+pub(crate) mod compaction;
 mod diagnostics;
 mod durable_tool_metadata;
 mod export_html;
@@ -10,6 +11,7 @@ mod legacy;
 pub mod session_manager;
 mod session_naming;
 
+pub use compaction::{CompactionKind, CompactionWrite};
 pub use diagnostics::{
     config_path, generate_diagnostics, get_system_info, latest_llm_log_path, read_capped,
     read_tail, recent_cli_log_paths, DiagnosticsConfig, DiagnosticsError, DiagnosticsExtensions,
