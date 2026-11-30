@@ -695,7 +695,7 @@ an external disconnect leaves stdio running. A serving failure exits nonzero
 without waiting for open input or HTTP peers, and makes no graceful-drainage
 guarantee.
 
-The fork provides three private ACP requests on either transport:
+The fork provides three private control requests on either ACP transport:
 
 ```text
 _goose/unstable/session/control/status
@@ -736,8 +736,54 @@ unanswered requests pending. Closing an HTTP request or SSE subscription alone
 does not terminate the logical ACP connection; explicit
 termination can abandon admitted work. Pause is process-local and never resumes
 automatically on disconnection. It excludes background naming and display labels;
-live voice and requested pause mutually refuse. Context inspection, editing and
-compaction control remain separate work.
+live voice and requested pause mutually refuse. Editing and compaction control
+remain separate work.
+
+Stored context inspection uses three additional private requests:
+
+| Method | Parameters | Result |
+| --- | --- | --- |
+| `_goose/unstable/session/context/messages/list` | `sessionId`, optional `after` and `limit` | Ordered metadata and nullable `nextCursor` |
+| `_goose/unstable/session/context/messages/read` | `sessionId`, `reference` | Occurrence reference, order and complete native `message` |
+| `_goose/unstable/session/context/instructions/read` | `sessionId` | Nullable `systemPromptOverride` and ordered `systemPromptExtras` entries (`key`, `text`) |
+
+These reads address stored sessions, including children, without loading a live
+session, attaching a connection, preparing providers or running hooks/inference.
+They require neither pause nor existing live ownership. Inspection does not
+activate a session for ordinary conversational requests.
+
+For HTTP, consume the SSE GET stream for the target `sessionId` using the same
+`Acp-Connection-Id`. If supplied on POST, `Acp-Session-Id` must match
+`params.sessionId`. Replies for a child do not arrive on the parent's stream;
+opening the child's stream does not load or attach that stored session.
+
+Listing defaults to 50 occurrences; explicit limits must be 1–100. Omitted or
+null `after` starts the first page; omitted or null `limit` uses the default.
+Pass `nextCursor` as `after` to continue. A null cursor marks the end. Listings
+preserve hidden occurrences and content-block order, reporting visibility,
+native markers and structural tool/action identities without bodies, arguments,
+results or arbitrary metadata. The compaction-summary flag recognizes the native
+marker and legacy continuation patterns; it provides no compaction lineage or
+execution-state inference.
+The limit bounds occurrences, not response bytes.
+
+References are decimal storage-row identities scoped to the selected session.
+They survive append, in-place updates and reopening the same database. Deletion
+or destructive replacement invalidates them; they are not portable between
+databases. Separate reads do not promise an immutable view. Persisted order is
+distinct from creation time; mixed old/new writers on the migrated database are
+unsupported.
+
+An undecodable occurrence fails the whole page with an internal error identifying
+its reference without echoing its body. A caller may explicitly supply that
+reference as `after` to inspect later occurrences; no row is skipped automatically.
+
+Explicit message reads return complete decoded native content and metadata,
+not original SQLite JSON or an exact provider request. Generated clients validate
+the response envelope while preserving the native message as an opaque value.
+Instruction reads return persisted values, preserving empty text and extras
+insertion order; they do not assemble an effective system prompt. Closing a
+client request does not guarantee cancellation of its server handler.
 
 :::info
 This command is automatically invoked by ACP-compatible clients and is not typically run directly by users. The client manages the lifecycle of the `goose acp` process. See [Set up goose in Zed](/docs/guides/zed) for an editor setup example, or [Build an app with goose](/docs/gdk/acp) to create your own client.

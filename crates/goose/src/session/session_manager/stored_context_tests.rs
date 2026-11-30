@@ -175,7 +175,9 @@ async fn pagination_uses_order_and_decodes_only_the_returned_rows() {
             .await
             .unwrap();
     }
-    sqlx::query("UPDATE messages SET content_json = 'invalid' WHERE id = ?")
+    let private_body = "private-corrupt-stored-content";
+    sqlx::query("UPDATE messages SET content_json = ? WHERE id = ?")
+        .bind(serde_json::to_string(private_body).unwrap())
         .bind(&references[2])
         .execute(pool)
         .await
@@ -192,6 +194,11 @@ async fn pagination_uses_order_and_decodes_only_the_returned_rows() {
         .await
         .unwrap_err();
     assert!(error.downcast_ref::<StoredContextError>().is_none());
+    assert!(error.downcast_ref::<serde_json::Error>().is_some());
+    assert!(error
+        .to_string()
+        .contains(&format!("occurrence {}", references[2])));
+    assert!(!error.to_string().contains(private_body));
     let tail = sm
         .list_stored_messages(&id, Some(&references[2]), 2)
         .await
@@ -221,7 +228,14 @@ async fn pagination_uses_order_and_decodes_only_the_returned_rows() {
         .execute(pool)
         .await
         .unwrap();
-    assert!(sm.read_stored_message(&id, &references[2]).await.is_err());
+    let error = sm
+        .read_stored_message(&id, &references[2])
+        .await
+        .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains(&format!("occurrence {}", references[2])));
+    assert!(!error.to_string().contains(private_body));
     let conversation = sm
         .get_session(&id, true)
         .await

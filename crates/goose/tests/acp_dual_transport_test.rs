@@ -261,6 +261,66 @@ fn http_controls_the_live_stdio_run_without_taking_its_attachment() {
                 .header("acp-connection-id", &connection)
                 .header("acp-session-id", &session);
             let params = json!({"sessionId": session});
+            let inspected = http_request(
+                request.try_clone().unwrap(), &mut stream, 20,
+                "_goose/unstable/session/context/messages/list", params.clone(),
+            ).await;
+            assert!(inspected.get("error").is_none(), "{inspected}");
+            let prompt = inspected["result"]["messages"].as_array().unwrap().iter()
+                .find(|message| message["role"] == "user" && message["turnContext"] == false).unwrap();
+            let body = http_request(
+                request.try_clone().unwrap(), &mut stream, 21,
+                "_goose/unstable/session/context/messages/read",
+                json!({"sessionId":session, "reference":prompt["reference"]}),
+            ).await;
+            assert!(body.get("error").is_none(), "{body}");
+            assert_eq!(body["result"]["message"]["content"][0]["text"], "start work");
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
+            let manager = goose::session::SessionManager::new(Paths::data_dir());
+            let child = manager.create_session(
+                cwd.path().to_owned(), "Stored child".into(),
+                goose::session::SessionType::SubAgent, goose::config::GooseMode::Auto,
+            ).await.unwrap();
+            manager.update(&child.id).parent_session_id(Some(session.clone()))
+                .apply().await.unwrap();
+            manager.add_message(
+                &child.id, &goose::conversation::message::Message::assistant().with_text("stored child body"),
+            ).await.unwrap();
+            let child_params = json!({"sessionId": child.id});
+            let accepted = client.post(&endpoint)
+                .header("X-Secret-Key", SECRET)
+                .header("acp-connection-id", &connection)
+                .json(&json!({"jsonrpc":"2.0", "id":22,
+                    "method":"_goose/unstable/session/context/messages/list", "params":child_params}))
+                .send().await.unwrap();
+            assert_eq!(accepted.status(), reqwest::StatusCode::ACCEPTED);
+            let mut child_stream = client.get(&endpoint)
+                .header("X-Secret-Key", SECRET)
+                .header("acp-connection-id", &connection)
+                .header("acp-session-id", &child.id)
+                .header("accept", "text/event-stream")
+                .send().await.unwrap().error_for_status().unwrap();
+            let child_list = http_response(&mut child_stream, 22).await;
+            assert!(child_list.get("error").is_none(), "{child_list}");
+            assert_eq!(child_list["result"]["sessionId"], child.id);
+            let child_request = client.post(&endpoint)
+                .header("X-Secret-Key", SECRET)
+                .header("acp-connection-id", &connection)
+                .header("acp-session-id", &child.id);
+            let child_body = http_request(
+                child_request.try_clone().unwrap(), &mut child_stream, 23,
+                "_goose/unstable/session/context/messages/read",
+                json!({"sessionId":child.id, "reference":child_list["result"]["messages"][0]["reference"]}),
+            ).await;
+            assert!(child_body.get("error").is_none(), "{child_body}");
+            assert_eq!(child_body["result"]["message"]["content"][0]["text"], "stored child body");
+            let child_status = http_request(
+                child_request, &mut child_stream, 24,
+                "_goose/unstable/session/control/status", child_params,
+            ).await;
+            assert!(child_status.get("error").is_some(), "{child_status}");
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
+            drop(child_stream);
             let mut missing_stream = client.get(&endpoint)
                 .header("X-Secret-Key", SECRET)
                 .header("acp-connection-id", &connection)

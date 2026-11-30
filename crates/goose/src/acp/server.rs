@@ -125,6 +125,7 @@ mod resources;
 mod schedule;
 mod slash_commands;
 mod sources;
+mod stored_context;
 mod tool_calls;
 mod tool_notifications;
 mod tools;

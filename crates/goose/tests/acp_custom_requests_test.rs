@@ -1474,6 +1474,360 @@ async fn seed_policy_session(
 
 #[test]
 #[serial]
+fn test_stored_context_inspects_unattached_sessions_without_activation() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    write_acp_global_config(DEFAULT_ACP_TEST_CONFIG);
+    run_test(async {
+        use goose::conversation::message::Message;
+        use goose::session::{SessionManager, SessionType};
+        use serde_json::json;
+        let data_root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let manager = SessionManager::new(data_root.path().to_path_buf());
+        let parent = manager
+            .create_session(
+                cwd.path().into(),
+                "Stored parent".into(),
+                SessionType::User,
+                goose::config::GooseMode::Auto,
+            )
+            .await
+            .unwrap();
+        let child = manager
+            .create_session(
+                cwd.path().into(),
+                "Stored child".into(),
+                SessionType::SubAgent,
+                goose::config::GooseMode::Auto,
+            )
+            .await
+            .unwrap();
+        manager
+            .update(&child.id)
+            .parent_session_id(Some(parent.id.clone()))
+            .apply()
+            .await
+            .unwrap();
+        manager
+            .update(&parent.id)
+            .system_prompt_override(Some(" exact\ninstructions ".into()))
+            .system_prompt_extras(
+                [
+                    ("z".into(), "last alphabetically".into()),
+                    ("a".into(), "first alphabetically".into()),
+                ]
+                .into_iter()
+                .collect(),
+            )
+            .apply()
+            .await
+            .unwrap();
+        for index in 0..52 {
+            manager
+                .add_message(
+                    &parent.id,
+                    &Message::user().with_text(format!("stored {index}")),
+                )
+                .await
+                .unwrap();
+        }
+        manager
+            .add_message(&child.id, &Message::assistant().with_text("child body"))
+            .await
+            .unwrap();
+        let activations = Arc::new(AtomicUsize::new(0));
+        let observed = activations.clone();
+        let conn = AcpServerConnection::new(
+            TestConnectionConfig {
+                data_root: data_root.path().to_path_buf(),
+                platform_tools_enabled: false,
+                provider_factory: Some(Arc::new(move |_| {
+                    observed.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(async { anyhow::bail!("inspection must not prepare a provider") })
+                })),
+                ..Default::default()
+            },
+            OpenAiFixture::new(vec![], Arc::new(IgnoreSessionId)).await,
+        )
+        .await;
+        let list = "_goose/unstable/session/context/messages/list";
+        let read = "_goose/unstable/session/context/messages/read";
+        let instructions = "_goose/unstable/session/context/instructions/read";
+        let control = "_goose/unstable/session/control/status";
+        for (id, text) in [(&parent.id, "stored 0"), (&child.id, "child body")] {
+            let params = json!({"sessionId": id});
+            assert!(send_custom(conn.cx(), control, params.clone())
+                .await
+                .is_err());
+            let page = send_custom(conn.cx(), list, params.clone()).await.unwrap();
+            let first = &page["messages"][0];
+            let body = send_custom(
+                conn.cx(),
+                read,
+                json!({"sessionId": id,
+                "reference": first["reference"]}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(body["message"]["content"][0]["text"], text);
+            let selected = send_custom(conn.cx(), instructions, params.clone())
+                .await
+                .unwrap();
+            if id == &parent.id {
+                assert_eq!(selected["systemPromptOverride"], " exact\ninstructions ");
+                assert_eq!(
+                    selected["systemPromptExtras"],
+                    json!([
+                    {"key":"z", "text":"last alphabetically"},
+                    {"key":"a", "text":"first alphabetically"}])
+                );
+                assert_eq!(page["messages"].as_array().unwrap().len(), 50);
+                assert_eq!(
+                    send_custom(
+                        conn.cx(),
+                        list,
+                        json!({"sessionId": id, "after":null, "limit":null})
+                    )
+                    .await
+                    .unwrap(),
+                    page
+                );
+                let tail = send_custom(
+                    conn.cx(),
+                    list,
+                    json!({"sessionId": id,
+                    "after":page["nextCursor"], "limit": 10}),
+                )
+                .await
+                .unwrap();
+                assert_eq!(tail["messages"].as_array().unwrap().len(), 2);
+                assert_eq!(tail.get("nextCursor"), Some(&json!(null)));
+                let end = send_custom(
+                    conn.cx(),
+                    list,
+                    json!({"sessionId": id,
+                    "after":tail["messages"][1]["reference"], "limit":1}),
+                )
+                .await
+                .unwrap();
+                assert_eq!(end["messages"], json!([]));
+                assert_eq!(end.get("nextCursor"), Some(&json!(null)));
+            } else {
+                assert_eq!(selected.get("systemPromptOverride"), Some(&json!(null)));
+                assert_eq!(selected["systemPromptExtras"], json!([]));
+            }
+            assert!(send_custom(conn.cx(), control, params).await.is_err());
+            assert_eq!(activations.load(Ordering::SeqCst), 0);
+            let error = send_custom(
+                conn.cx(),
+                "session/prompt",
+                json!({"sessionId": id,
+                "prompt":[{"type":"text", "text":"must remain unattached"}]}),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("session/new or session/load"),
+                "{error}"
+            );
+            assert_eq!(activations.load(Ordering::SeqCst), 0);
+        }
+        let empty = manager
+            .create_session(
+                cwd.path().into(),
+                "Empty".into(),
+                SessionType::User,
+                goose::config::GooseMode::Auto,
+            )
+            .await
+            .unwrap();
+        let page = send_custom(conn.cx(), list, json!({"sessionId": empty.id}))
+            .await
+            .unwrap();
+        assert_eq!(page["messages"], json!([]));
+        assert_eq!(page.get("nextCursor"), Some(&json!(null)));
+        manager
+            .update(&empty.id)
+            .system_prompt_override(Some(String::new()))
+            .apply()
+            .await
+            .unwrap();
+        let selected = send_custom(conn.cx(), instructions, json!({"sessionId":empty.id}))
+            .await
+            .unwrap();
+        assert_eq!(selected["systemPromptOverride"], "");
+        assert_eq!(activations.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            manager
+                .get_session(&parent.id, true)
+                .await
+                .unwrap()
+                .message_count,
+            52
+        );
+    });
+}
+
+#[test]
+#[serial]
+fn test_stored_context_reports_input_scope_and_decoding_failures() {
+    write_acp_global_config(DEFAULT_ACP_TEST_CONFIG);
+    run_test(async {
+        use agent_client_protocol::ErrorCode;
+        use goose::session::session_manager::{DB_NAME, SESSIONS_FOLDER};
+        use goose::session::SessionManager;
+        use serde_json::json;
+        let data_root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let stored = seed_policy_session(data_root.path(), cwd.path()).await;
+        let other = seed_policy_session(data_root.path(), cwd.path()).await;
+        let manager = SessionManager::new(data_root.path().to_path_buf());
+        let reference = manager
+            .list_stored_messages(&stored.id, None, 1)
+            .await
+            .unwrap()
+            .messages[0]
+            .reference
+            .clone();
+        let conn = explicit_connection(data_root.path()).await;
+        let list = "_goose/unstable/session/context/messages/list";
+        let read = "_goose/unstable/session/context/messages/read";
+        for (method, params) in [
+            (list, json!({})),
+            (list, json!({"sessionId":stored.id, "limit":0})),
+            (list, json!({"sessionId":stored.id, "limit":101})),
+            (list, json!({"sessionId":stored.id, "limit":-1})),
+            (read, json!({"sessionId":stored.id, "reference":23})),
+            (
+                read,
+                json!({"sessionId":stored.id, "reference":"not-a-reference"}),
+            ),
+        ] {
+            assert_eq!(
+                send_custom(conn.cx(), method, params)
+                    .await
+                    .unwrap_err()
+                    .code,
+                ErrorCode::InvalidParams
+            );
+        }
+        for (method, params) in [
+            (list, json!({"sessionId":"missing"})),
+            (read, json!({"sessionId":"missing", "reference":reference})),
+            (
+                "_goose/unstable/session/context/instructions/read",
+                json!({"sessionId":"missing"}),
+            ),
+            (read, json!({"sessionId":other.id, "reference":reference})),
+            (list, json!({"sessionId":other.id, "after":reference})),
+        ] {
+            assert_eq!(
+                send_custom(conn.cx(), method, params)
+                    .await
+                    .unwrap_err()
+                    .code,
+                ErrorCode::ResourceNotFound
+            );
+        }
+        let pool = sqlx::SqlitePool::connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(data_root.path().join(SESSIONS_FOLDER).join(DB_NAME)),
+        )
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM messages WHERE id = ?")
+            .bind(&reference)
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (method, params) in [
+            (read, json!({"sessionId":stored.id, "reference":reference})),
+            (list, json!({"sessionId":stored.id, "after":reference})),
+        ] {
+            assert_eq!(
+                send_custom(conn.cx(), method, params)
+                    .await
+                    .unwrap_err()
+                    .code,
+                ErrorCode::ResourceNotFound
+            );
+        }
+        manager
+            .add_message(
+                &other.id,
+                &goose::conversation::message::Message::user()
+                    .with_text("after corrupt occurrence"),
+            )
+            .await
+            .unwrap();
+        let other_reference = manager
+            .list_stored_messages(&other.id, None, 1)
+            .await
+            .unwrap()
+            .messages[0]
+            .reference
+            .clone();
+        let private_body = "private-corrupt-acp-body";
+        sqlx::query("UPDATE messages SET content_json = ? WHERE id = ?")
+            .bind(serde_json::to_string(private_body).unwrap())
+            .bind(&other_reference)
+            .execute(&pool)
+            .await
+            .unwrap();
+        for role in ["user", "unsupported"] {
+            sqlx::query("UPDATE messages SET role = ? WHERE id = ?")
+                .bind(role)
+                .bind(&other_reference)
+                .execute(&pool)
+                .await
+                .unwrap();
+            for (method, params) in [
+                (
+                    read,
+                    json!({"sessionId":other.id, "reference":other_reference}),
+                ),
+                (list, json!({"sessionId":other.id})),
+            ] {
+                let error = send_custom(conn.cx(), method, params).await.unwrap_err();
+                assert_eq!(error.code, ErrorCode::InternalError);
+                assert!(error
+                    .data
+                    .as_ref()
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("occurrence {other_reference}")));
+                assert!(!serde_json::to_string(&error)
+                    .unwrap()
+                    .contains(private_body));
+            }
+            let page = send_custom(
+                conn.cx(),
+                list,
+                json!({"sessionId":other.id, "after":other_reference}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(page["messages"].as_array().unwrap().len(), 1);
+            let body = send_custom(
+                conn.cx(),
+                read,
+                json!({"sessionId":other.id, "reference":page["messages"][0]["reference"]}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                body["message"]["content"][0]["text"],
+                "after corrupt occurrence"
+            );
+        }
+        pool.close().await;
+    });
+}
+
+#[test]
+#[serial]
 fn test_explicit_selection_rejects_canonical_collisions_before_activation() {
     write_acp_global_config(DEFAULT_ACP_TEST_CONFIG);
     run_test(async {

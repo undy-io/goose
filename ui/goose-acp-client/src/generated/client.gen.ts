@@ -184,6 +184,12 @@ import type {
   SetToolPermissionsResponse_unstable,
   SteerSessionRequest_unstable,
   SteerSessionResponse_unstable,
+  StoredContextInstructionsReadRequest_unstable,
+  StoredContextInstructionsReadResponse_unstable,
+  StoredContextMessageReadRequest_unstable,
+  StoredContextMessageReadResponse_unstable,
+  StoredContextMessagesListRequest_unstable,
+  StoredContextMessagesListResponse_unstable,
   TruncateSessionConversationRequest_unstable,
   UnarchiveSessionRequest_unstable,
   UnpauseScheduleRequest_unstable,
@@ -270,6 +276,9 @@ import {
   zSessionControlResponse_unstable,
   zSetToolPermissionsResponse_unstable,
   zSteerSessionResponse_unstable,
+  zStoredContextInstructionsReadResponse_unstable,
+  zStoredContextMessageReadResponse_unstable,
+  zStoredContextMessagesListResponse_unstable,
   zUpdateScheduleResponse_unstable,
   zUpdateSourceResponse_unstable,
 } from './zod.gen.js';
@@ -430,6 +439,42 @@ export class GooseExtClient {
     return zSessionControlResponse_unstable.parse(
       raw,
     ) as SessionControlResponse_unstable;
+  }
+
+  async sessionContextMessagesList_unstable(
+    params: StoredContextMessagesListRequest_unstable,
+  ): Promise<StoredContextMessagesListResponse_unstable> {
+    const raw = await this.conn.request(
+      "_goose/unstable/session/context/messages/list",
+      params,
+    );
+    return zStoredContextMessagesListResponse_unstable.parse(
+      raw,
+    ) as StoredContextMessagesListResponse_unstable;
+  }
+
+  async sessionContextMessagesRead_unstable(
+    params: StoredContextMessageReadRequest_unstable,
+  ): Promise<StoredContextMessageReadResponse_unstable> {
+    const raw = await this.conn.request(
+      "_goose/unstable/session/context/messages/read",
+      params,
+    );
+    return zStoredContextMessageReadResponse_unstable.parse(
+      raw,
+    ) as StoredContextMessageReadResponse_unstable;
+  }
+
+  async sessionContextInstructionsRead_unstable(
+    params: StoredContextInstructionsReadRequest_unstable,
+  ): Promise<StoredContextInstructionsReadResponse_unstable> {
+    const raw = await this.conn.request(
+      "_goose/unstable/session/context/instructions/read",
+      params,
+    );
+    return zStoredContextInstructionsReadResponse_unstable.parse(
+      raw,
+    ) as StoredContextInstructionsReadResponse_unstable;
   }
 
   async sessionLiveVoiceAvailability_unstable(

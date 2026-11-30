@@ -13,7 +13,7 @@ use crate::session::extension_data::{EnabledExtensionsState, ExtensionData, Exte
 use crate::session::session_naming::{
     generate_session_name, MSG_COUNT_FOR_SESSION_NAME_GENERATION,
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{DateTime, TimeZone, Utc};
 use futures::TryStreamExt;
 use goose_providers::conversation::token_usage::Usage;
@@ -112,8 +112,11 @@ impl StoredMessageRow {
         let reference = self.id.to_string();
         let order = self.message_order;
         let message = self
-            .decode_message()?
-            .ok_or_else(|| anyhow::anyhow!("unsupported stored message role"))?;
+            .decode_message()
+            .with_context(|| format!("could not decode stored message occurrence {reference}"))?
+            .ok_or_else(|| {
+                anyhow::anyhow!("unsupported role in stored message occurrence {reference}")
+            })?;
         Ok(StoredMessage {
             reference,
             order,

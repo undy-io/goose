@@ -1378,6 +1378,250 @@
       "x-side": "agent",
       "x-method": "_goose/unstable/session/control/resume"
     },
+    "StoredContextMessagesListRequest_unstable": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "after": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "Defaults to 50; accepted values are 1 through 100.",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "description": "List stored message metadata without attaching the session or returning bodies.",
+      "x-side": "agent",
+      "x-method": "_goose/unstable/session/context/messages/list"
+    },
+    "StoredContextMessagesListResponse_unstable": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "messages": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/StoredContextMessageMetadata"
+          }
+        },
+        "nextCursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "sessionId",
+        "messages"
+      ],
+      "x-side": "agent",
+      "x-method": "_goose/unstable/session/context/messages/list"
+    },
+    "StoredContextMessageMetadata": {
+      "type": "object",
+      "properties": {
+        "reference": {
+          "type": "string"
+        },
+        "order": {
+          "type": "integer"
+        },
+        "messageId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "role": {
+          "type": "string"
+        },
+        "created": {
+          "type": "integer"
+        },
+        "userVisible": {
+          "type": "boolean"
+        },
+        "agentVisible": {
+          "type": "boolean"
+        },
+        "steer": {
+          "type": "boolean"
+        },
+        "turnContext": {
+          "type": "boolean"
+        },
+        "outputTokenLimitReached": {
+          "type": "boolean"
+        },
+        "compactionSummary": {
+          "type": "boolean"
+        },
+        "content": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/StoredContextContentDescriptor"
+          }
+        }
+      },
+      "required": [
+        "reference",
+        "order",
+        "role",
+        "created",
+        "userVisible",
+        "agentVisible",
+        "steer",
+        "turnContext",
+        "outputTokenLimitReached",
+        "compactionSummary",
+        "content"
+      ],
+      "description": "An occurrence reference belongs to this session and database, not its native message ID."
+    },
+    "StoredContextContentDescriptor": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "toolName": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "actionType": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "description": "Structural facts about one content block; excludes bodies, arguments and results."
+    },
+    "StoredContextMessageReadRequest_unstable": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "reference": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId",
+        "reference"
+      ],
+      "description": "Read one stored occurrence using its session-scoped reference.",
+      "x-side": "agent",
+      "x-method": "_goose/unstable/session/context/messages/read"
+    },
+    "StoredContextMessageReadResponse_unstable": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "reference": {
+          "type": "string"
+        },
+        "order": {
+          "type": "integer"
+        },
+        "message": {
+          "description": "Native decoded message, including content and metadata; not provider wire input."
+        }
+      },
+      "required": [
+        "sessionId",
+        "reference",
+        "order",
+        "message"
+      ],
+      "x-side": "agent",
+      "x-method": "_goose/unstable/session/context/messages/read"
+    },
+    "StoredContextInstructionsReadRequest_unstable": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "description": "Read persisted prompt override and extras without building an effective prompt.",
+      "x-side": "agent",
+      "x-method": "_goose/unstable/session/context/instructions/read"
+    },
+    "StoredContextInstructionsReadResponse_unstable": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "systemPromptOverride": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "systemPromptExtras": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/StoredContextInstructionExtra"
+          },
+          "description": "Extras in persisted insertion order."
+        }
+      },
+      "required": [
+        "sessionId",
+        "systemPromptExtras"
+      ],
+      "x-side": "agent",
+      "x-method": "_goose/unstable/session/context/instructions/read"
+    },
+    "StoredContextInstructionExtra": {
+      "type": "object",
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "key",
+        "text"
+      ]
+    },
     "LiveVoiceAvailabilityRequest_unstable": {
       "type": "object",
       "properties": {
@@ -7458,6 +7702,33 @@
                 {
                   "allOf": [
                     {
+                      "$ref": "#/$defs/StoredContextMessagesListRequest_unstable"
+                    }
+                  ],
+                  "description": "Params for _goose/unstable/session/context/messages/list",
+                  "title": "StoredContextMessagesListRequest_unstable"
+                },
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/$defs/StoredContextMessageReadRequest_unstable"
+                    }
+                  ],
+                  "description": "Params for _goose/unstable/session/context/messages/read",
+                  "title": "StoredContextMessageReadRequest_unstable"
+                },
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/$defs/StoredContextInstructionsReadRequest_unstable"
+                    }
+                  ],
+                  "description": "Params for _goose/unstable/session/context/instructions/read",
+                  "title": "StoredContextInstructionsReadRequest_unstable"
+                },
+                {
+                  "allOf": [
+                    {
                       "$ref": "#/$defs/LiveVoiceAvailabilityRequest_unstable"
                     }
                   ],
@@ -8454,6 +8725,30 @@
                         }
                       ],
                       "title": "SessionControlResponse_unstable"
+                    },
+                    {
+                      "allOf": [
+                        {
+                          "$ref": "#/$defs/StoredContextMessagesListResponse_unstable"
+                        }
+                      ],
+                      "title": "StoredContextMessagesListResponse_unstable"
+                    },
+                    {
+                      "allOf": [
+                        {
+                          "$ref": "#/$defs/StoredContextMessageReadResponse_unstable"
+                        }
+                      ],
+                      "title": "StoredContextMessageReadResponse_unstable"
+                    },
+                    {
+                      "allOf": [
+                        {
+                          "$ref": "#/$defs/StoredContextInstructionsReadResponse_unstable"
+                        }
+                      ],
+                      "title": "StoredContextInstructionsReadResponse_unstable"
                     },
                     {
                       "allOf": [

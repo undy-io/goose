@@ -158,6 +158,30 @@ impl AcpConnection {
         self.on_session_control_resume(req)
     }
 
+    #[custom_method(StoredContextMessagesListRequest)]
+    async fn dispatch_list_stored_context_messages(
+        &self,
+        req: StoredContextMessagesListRequest,
+    ) -> Result<StoredContextMessagesListResponse, agent_client_protocol::Error> {
+        self.on_list_stored_context_messages(req).await
+    }
+
+    #[custom_method(StoredContextMessageReadRequest)]
+    async fn dispatch_read_stored_context_message(
+        &self,
+        req: StoredContextMessageReadRequest,
+    ) -> Result<StoredContextMessageReadResponse, agent_client_protocol::Error> {
+        self.on_read_stored_context_message(req).await
+    }
+
+    #[custom_method(StoredContextInstructionsReadRequest)]
+    async fn dispatch_read_stored_context_instructions(
+        &self,
+        req: StoredContextInstructionsReadRequest,
+    ) -> Result<StoredContextInstructionsReadResponse, agent_client_protocol::Error> {
+        self.on_read_stored_context_instructions(req).await
+    }
+
     #[custom_method(LiveVoiceAvailabilityRequest)]
     async fn dispatch_live_voice_availability(
         &self,

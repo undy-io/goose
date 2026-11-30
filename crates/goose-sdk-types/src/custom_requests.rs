@@ -280,6 +280,101 @@ pub struct SessionControlResponse {
     pub detail: Option<String>,
 }
 
+/// List stored message metadata without attaching the session or returning bodies.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, JsonRpcRequest)]
+#[request(method = "_goose/unstable/session/context/messages/list", response = StoredContextMessagesListResponse)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredContextMessagesListRequest {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// Defaults to 50; accepted values are 1 through 100.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, JsonRpcResponse)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredContextMessagesListResponse {
+    pub session_id: String,
+    pub messages: Vec<StoredContextMessageMetadata>,
+    pub next_cursor: Option<String>,
+}
+
+/// An occurrence reference belongs to this session and database, not its native message ID.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredContextMessageMetadata {
+    pub reference: String,
+    pub order: i64,
+    pub message_id: Option<String>,
+    pub role: String,
+    pub created: i64,
+    pub user_visible: bool,
+    pub agent_visible: bool,
+    pub steer: bool,
+    pub turn_context: bool,
+    pub output_token_limit_reached: bool,
+    pub compaction_summary: bool,
+    pub content: Vec<StoredContextContentDescriptor>,
+}
+
+/// Structural facts about one content block; excludes bodies, arguments and results.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredContextContentDescriptor {
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action_type: Option<String>,
+}
+
+/// Read one stored occurrence using its session-scoped reference.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, JsonRpcRequest)]
+#[request(method = "_goose/unstable/session/context/messages/read", response = StoredContextMessageReadResponse)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredContextMessageReadRequest {
+    pub session_id: String,
+    pub reference: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, JsonRpcResponse)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredContextMessageReadResponse {
+    pub session_id: String,
+    pub reference: String,
+    pub order: i64,
+    /// Native decoded message, including content and metadata; not provider wire input.
+    pub message: serde_json::Value,
+}
+
+/// Read persisted prompt override and extras without building an effective prompt.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, JsonRpcRequest)]
+#[request(method = "_goose/unstable/session/context/instructions/read", response = StoredContextInstructionsReadResponse)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredContextInstructionsReadRequest {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, JsonRpcResponse)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredContextInstructionsReadResponse {
+    pub session_id: String,
+    pub system_prompt_override: Option<String>,
+    /// Extras in persisted insertion order.
+    pub system_prompt_extras: Vec<StoredContextInstructionExtra>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredContextInstructionExtra {
+    pub key: String,
+    pub text: String,
+}
+
 /// Ask whether a new or existing chat can enter direct Live voice.
 #[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema, JsonRpcRequest)]
 #[request(

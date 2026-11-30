@@ -450,6 +450,82 @@ export const zSessionControlResumeRequest_unstable = z.object({
 });
 
 /**
+ * List stored message metadata without attaching the session or returning bodies.
+ */
+export const zStoredContextMessagesListRequest_unstable = z.object({
+    sessionId: z.string(),
+    after: z.string().nullish(),
+    limit: z.int().gte(0).nullish()
+});
+
+/**
+ * Structural facts about one content block; excludes bodies, arguments and results.
+ */
+export const zStoredContextContentDescriptor = z.object({
+    kind: z.string(),
+    id: z.string().nullish(),
+    toolName: z.string().nullish(),
+    actionType: z.string().nullish()
+});
+
+/**
+ * An occurrence reference belongs to this session and database, not its native message ID.
+ */
+export const zStoredContextMessageMetadata = z.object({
+    reference: z.string(),
+    order: z.int(),
+    messageId: z.string().nullish(),
+    role: z.string(),
+    created: z.int(),
+    userVisible: z.boolean(),
+    agentVisible: z.boolean(),
+    steer: z.boolean(),
+    turnContext: z.boolean(),
+    outputTokenLimitReached: z.boolean(),
+    compactionSummary: z.boolean(),
+    content: z.array(zStoredContextContentDescriptor)
+});
+
+export const zStoredContextMessagesListResponse_unstable = z.object({
+    sessionId: z.string(),
+    messages: z.array(zStoredContextMessageMetadata),
+    nextCursor: z.string().nullish()
+});
+
+/**
+ * Read one stored occurrence using its session-scoped reference.
+ */
+export const zStoredContextMessageReadRequest_unstable = z.object({
+    sessionId: z.string(),
+    reference: z.string()
+});
+
+export const zStoredContextMessageReadResponse_unstable = z.object({
+    sessionId: z.string(),
+    reference: z.string(),
+    order: z.int(),
+    message: z.unknown()
+});
+
+/**
+ * Read persisted prompt override and extras without building an effective prompt.
+ */
+export const zStoredContextInstructionsReadRequest_unstable = z.object({
+    sessionId: z.string()
+});
+
+export const zStoredContextInstructionExtra = z.object({
+    key: z.string(),
+    text: z.string()
+});
+
+export const zStoredContextInstructionsReadResponse_unstable = z.object({
+    sessionId: z.string(),
+    systemPromptOverride: z.string().nullish(),
+    systemPromptExtras: z.array(zStoredContextInstructionExtra)
+});
+
+/**
  * Ask whether a new or existing chat can enter direct Live voice.
  */
 export const zLiveVoiceAvailabilityRequest_unstable = z.object({
@@ -2403,6 +2479,9 @@ export const zExtRequest = z.object({
             zSessionControlStatusRequest_unstable,
             zSessionControlPauseRequest_unstable,
             zSessionControlResumeRequest_unstable,
+            zStoredContextMessagesListRequest_unstable,
+            zStoredContextMessageReadRequest_unstable,
+            zStoredContextInstructionsReadRequest_unstable,
             zLiveVoiceAvailabilityRequest_unstable,
             zLiveVoiceStartRequest_unstable,
             zLiveVoiceStopRequest_unstable,
@@ -2522,6 +2601,9 @@ export const zExtResponse = z.union([
                 zAppsDeleteResponse_unstable,
                 zSteerSessionResponse_unstable,
                 zSessionControlResponse_unstable,
+                zStoredContextMessagesListResponse_unstable,
+                zStoredContextMessageReadResponse_unstable,
+                zStoredContextInstructionsReadResponse_unstable,
                 zLiveVoiceAvailabilityResponse_unstable,
                 zLiveVoiceStartResponse_unstable,
                 zDiagnosticsGetResponse_unstable,
