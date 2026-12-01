@@ -3,6 +3,7 @@ use std::sync::Arc;
 use anyhow::{anyhow, Result};
 use tokio::sync::oneshot;
 
+use super::session_control::PausedMutationKind;
 use super::StateMachineServices;
 use crate::session::context_edit::{EditFailure, StoredContextEdit, StoredContextEditOutcome};
 
@@ -46,7 +47,7 @@ impl StateMachineServices {
             guard = confirmations.confirmation_submission_lock.lock() => guard,
         };
         let reservation = self.runtime.with_owned_control(&session_id, |control| {
-            control.try_edit(|| !sender.is_closed())
+            control.try_mutation(PausedMutationKind::Edit, || !sender.is_closed())
         });
         let reservation = match reservation {
             Ok(Some(reservation)) => reservation,

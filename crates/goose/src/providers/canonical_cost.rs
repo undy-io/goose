@@ -55,6 +55,12 @@ pub(crate) fn resolve_usage_cost(
     }
 }
 
+pub(crate) fn enrich_usage_cost(provider: Option<&str>, usage: &mut ProviderUsage) {
+    let (cost, cost_source) = resolve_usage_cost(provider, usage);
+    usage.cost = cost;
+    usage.cost_source = cost_source;
+}
+
 /// Resolve the pricing for a provider/model honoring the precedence described
 /// in this module's documentation.
 pub(crate) fn resolve_pricing(provider: &str, model: &str) -> Option<Pricing> {
@@ -230,6 +236,55 @@ mod tests {
             resolve_usage_cost(Some("chatgpt_codex"), &usage),
             (Some(7.0), Some(CostSource::ProviderReported))
         );
+    }
+
+    #[test]
+    fn usage_cost_enrichment_preserves_nonpricing_evidence() {
+        let mut reported =
+            ProviderUsage::new("private-model".into(), usage(Some(100), Some(20), Some(30)))
+                .with_cost(7.0, CostSource::Estimated);
+        reported.response_id = Some("response-evidence".into());
+        reported.request_id = Some("request-evidence".into());
+        reported.finish_reasons = Some(vec!["stop".into()]);
+        reported.stats = Some(Default::default());
+        reported.additional_data = Some(
+            serde_json::json!({"provider_detail": {"retained": true}})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        let mut expected = serde_json::to_value(&reported).unwrap();
+        expected.as_object_mut().unwrap().remove("cost");
+        expected.as_object_mut().unwrap().remove("cost_source");
+
+        enrich_usage_cost(None, &mut reported);
+
+        assert_eq!(reported.cost, Some(7.0));
+        assert_eq!(reported.cost_source, Some(CostSource::ProviderReported));
+        let mut actual = serde_json::to_value(&reported).unwrap();
+        actual.as_object_mut().unwrap().remove("cost");
+        actual.as_object_mut().unwrap().remove("cost_source");
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn usage_cost_enrichment_estimates_or_clears_stale_cost_sources() {
+        let mut estimated =
+            ProviderUsage::new("gpt-5.6-sol".into(), usage(Some(1_000), Some(200), None));
+        estimated.cost_source = Some(CostSource::ProviderReported);
+        let expected =
+            estimate_model_cost("chatgpt_codex", &estimated.model, &estimated.usage).unwrap();
+
+        enrich_usage_cost(Some("chatgpt_codex"), &mut estimated);
+
+        assert_eq!(estimated.cost, Some(expected));
+        assert_eq!(estimated.cost_source, Some(CostSource::Estimated));
+
+        let mut unpriced = ProviderUsage::new("private-model".into(), estimated.usage);
+        unpriced.cost_source = Some(CostSource::Estimated);
+        enrich_usage_cost(None, &mut unpriced);
+        assert_eq!(unpriced.cost, None);
+        assert_eq!(unpriced.cost_source, None);
     }
 
     #[test]

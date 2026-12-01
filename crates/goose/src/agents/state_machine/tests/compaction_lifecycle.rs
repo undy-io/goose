@@ -55,6 +55,11 @@ async fn proactive_and_manual_compaction_continue_with_replaced_usage() -> Resul
         .iter()
         .find(|m| m.is_compaction_summary())
         .unwrap();
+    assert!(compacted
+        .conversation()
+        .iter()
+        .filter(|message| message.is_agent_visible())
+        .all(|message| message.id.is_some()));
     let lineage = summary
         .metadata
         .operation_note("compaction", "lineage")
@@ -83,6 +88,11 @@ async fn proactive_and_manual_compaction_continue_with_replaced_usage() -> Resul
 
     let first_manual = pipeline.run(["/compact"]).await?;
     let second_manual = pipeline.run(["/summarize"]).await?;
+    assert!(second_manual
+        .conversation()
+        .iter()
+        .filter(|message| message.is_agent_visible())
+        .all(|message| message.id.is_some()));
     first_manual.assert_emitted("Compaction complete");
     let (replaced, stored) = first_manual.replaced_and_stored_ids();
     assert_eq!(replaced, stored);
@@ -784,4 +794,543 @@ async fn a_small_model_compacts_a_large_tool_result_out_of_the_conversation() ->
         .any(|message| message.as_concat_text().contains(&large_result)));
 
     Ok(())
+}
+
+mod paused_management_compaction {
+    use super::super::dummy_api::ResponseGate;
+    use super::*;
+    use crate::agents::{ContextCompactionError, SessionConfig, StateMachineServices};
+    use crate::conversation::message::{MessageMetadata, TOOL_META_EXTERNAL_DISPATCH_KEY};
+    use crate::session::{CompactionFailure, SessionType};
+    use futures::TryStreamExt;
+    use goose_sdk_types::custom_requests::SessionControlPhase;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    async fn paused(pipeline: &pipeline::TestPipeline) -> Result<Arc<StateMachineServices>> {
+        let services = pipeline.services().await.clone();
+        services.touch_session(&pipeline.session_id).await;
+        services.control_pause(&pipeline.session_id)?;
+        Ok(services)
+    }
+
+    struct Release(ResponseGate);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+
+    #[tokio::test]
+    async fn management_compacts_an_empty_stored_session_without_starting_tools() -> Result<()> {
+        let (pipeline, api) = test_pipeline().await?;
+        assert!(pipeline.session().await?.conversation.unwrap().is_empty());
+        let services = paused(&pipeline).await?;
+        api.on(SUMMARIZE_HISTORY).reply("empty-context summary");
+
+        let receipt = services
+            .compact_stored_context(pipeline.session_id.clone())
+            .await?;
+
+        assert!(receipt.input_references.is_empty());
+        let summary = pipeline
+            .session_manager
+            .read_stored_message(&pipeline.session_id, &receipt.reference)
+            .await?;
+        assert!(summary.message.is_compaction_summary());
+        assert_eq!(summary.message.as_concat_text(), "empty-context summary");
+        let lineage = summary
+            .message
+            .metadata
+            .operation_note("compaction", "lineage")
+            .unwrap();
+        assert_eq!(lineage["kind"], "management");
+        assert_eq!(lineage["inputs"], serde_json::json!([]));
+        assert_eq!(lineage["summary"], receipt.reference);
+        assert_eq!(
+            services.control_status(&pipeline.session_id)?.phase,
+            SessionControlPhase::Paused
+        );
+        assert_eq!(pipeline.calculator_total(), 0);
+        assert_eq!(api.call_count(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn management_compaction_preserves_native_layout_and_bills_independently() -> Result<()> {
+        let (pipeline, api) = test_pipeline().await?;
+        pipeline
+            .seed([
+                Message::user().with_text("current management task"),
+                Message::assistant().with_text("completed work"),
+                Message::user()
+                    .with_text("retained turn context")
+                    .with_metadata(MessageMetadata::agent_only().with_turn_context()),
+            ])
+            .await?;
+        let before = pipeline.session().await?;
+        let references = before.stored_message_references.as_ref().unwrap();
+        let services = paused(&pipeline).await?;
+        api.on(SUMMARIZE_HISTORY).reply("management summary");
+
+        let receipt = services
+            .compact_stored_context(pipeline.session_id.clone())
+            .await?;
+
+        assert_eq!(api.call_count(), 1);
+        assert_eq!(
+            receipt.input_references,
+            references[..2]
+                .iter()
+                .map(i64::to_string)
+                .collect::<Vec<_>>()
+        );
+        let stored = pipeline
+            .session_manager
+            .read_stored_message(&pipeline.session_id, &receipt.reference)
+            .await?;
+        assert_eq!(stored.message.as_concat_text(), "management summary");
+        let lineage = stored
+            .message
+            .metadata
+            .operation_note("compaction", "lineage")
+            .unwrap();
+        assert_eq!(lineage["kind"], "management");
+        assert_eq!(lineage["summary"], receipt.reference);
+        assert_eq!(
+            lineage["inputs"],
+            serde_json::json!(receipt.input_references)
+        );
+        let after = pipeline.session().await?;
+        assert_eq!(
+            &after.stored_message_references.as_ref().unwrap()[..references.len()],
+            references
+        );
+        let messages = after.conversation.as_ref().unwrap();
+        for (old, actual) in before
+            .conversation
+            .as_ref()
+            .unwrap()
+            .iter()
+            .zip(messages.iter())
+        {
+            assert_eq!(actual.id, old.id);
+            assert_eq!(actual.content, old.content);
+            assert!(!actual.is_agent_visible());
+        }
+        assert!(messages
+            .iter()
+            .skip(references.len())
+            .all(|message| message.id.is_some()));
+        assert!(messages.iter().any(|message| message.is_agent_visible()
+            && message.as_concat_text() == "current management task"));
+        assert!(messages
+            .iter()
+            .any(|message| message.is_agent_visible() && message.is_turn_context()));
+        assert!(messages.iter().any(|message| message.is_agent_visible()
+            && message
+                .as_concat_text()
+                .contains("Your context was compacted")));
+        assert_eq!(
+            after.accumulated_usage.input_tokens,
+            Some(api.calls()[0].input_tokens())
+        );
+        assert_eq!(
+            after.accumulated_usage.output_tokens,
+            Some("management summary".chars().count() as i64)
+        );
+        assert_eq!(
+            after.usage.total_tokens,
+            Some(crate::context_mgmt::count_context_tokens(messages.messages()).await?)
+        );
+        assert_eq!(after.usage.input_tokens, after.usage.total_tokens);
+        assert_eq!(after.usage.output_tokens, None);
+        assert_eq!(
+            services.control_status(&pipeline.session_id)?.phase,
+            SessionControlPhase::Paused
+        );
+
+        services.control_resume(&pipeline.session_id)?;
+        api.on("continue managed work")
+            .reply("continued managed work");
+        services
+            .reply(
+                Message::user().with_text("continue managed work"),
+                SessionConfig {
+                    id: pipeline.session_id.clone(),
+                    schedule_id: None,
+                    max_turns: Some(3),
+                },
+                None,
+            )
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert!(api
+            .calls()
+            .last()
+            .unwrap()
+            .input_contains("management summary"));
+        assert!(pipeline
+            .session()
+            .await?
+            .conversation
+            .unwrap()
+            .iter()
+            .any(|message| message.as_concat_text() == "continued managed work"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn management_pending_tools_use_native_scope_and_exclude_external_observations(
+    ) -> Result<()> {
+        for (kickoff, external) in [(false, false), (true, false), (false, true)] {
+            let (pipeline, api) = test_pipeline().await?;
+            if kickoff {
+                pipeline
+                    .seed([Message::user().with_text("native scope")])
+                    .await?;
+            }
+            pipeline
+                .seed([Message::assistant().with_tool_request_with_metadata(
+                    "pending",
+                    Ok(CallToolRequestParams::new(ADD)),
+                    None,
+                    external.then(|| serde_json::json!({ TOOL_META_EXTERNAL_DISPATCH_KEY: true })),
+                )])
+                .await?;
+            let before = pipeline.session().await?;
+            let services = paused(&pipeline).await?;
+            api.on(SUMMARIZE_HISTORY)
+                .reply("external observation summarized");
+            let result = services
+                .compact_stored_context(pipeline.session_id.clone())
+                .await;
+            if external {
+                result?;
+                assert_eq!(api.call_count(), 1);
+            } else {
+                assert!(matches!(
+                    result.unwrap_err().downcast_ref(),
+                    Some(ContextCompactionError::PendingTools)
+                ));
+                assert_eq!(api.call_count(), 0);
+                let after = pipeline.session().await?;
+                assert_eq!(after.conversation, before.conversation);
+                assert_eq!(
+                    after.stored_message_references,
+                    before.stored_message_references
+                );
+            }
+            assert_eq!(pipeline.calculator_total(), 0);
+            services.control_resume(&pipeline.session_id)?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn management_refuses_provider_owned_context_before_inference() -> Result<()> {
+        let (pipeline, api) = pipeline::test_pipeline_with(ProviderFeatures {
+            manages_own_context: true,
+            ..ProviderFeatures::default()
+        })
+        .await?;
+        pipeline
+            .seed([Message::user().with_text("provider-owned history")])
+            .await?;
+        let services = paused(&pipeline).await?;
+        let error = services
+            .compact_stored_context(pipeline.session_id.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(ContextCompactionError::ProviderContext)
+        ));
+        assert_eq!(api.call_count(), 0);
+        services.control_resume(&pipeline.session_id)?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn admitted_management_compaction_finishes_after_observer_loss() -> Result<()> {
+        let (pipeline, api) = test_pipeline().await?;
+        pipeline
+            .seed([Message::user().with_text("observer task")])
+            .await?;
+        let services = paused(&pipeline).await?;
+        let gate = api.on(SUMMARIZE_HISTORY).hold_reply("observer summary");
+        let _release = Release(gate.clone());
+        let observer = tokio::spawn({
+            let services = services.clone();
+            let id = pipeline.session_id.clone();
+            async move { services.compact_stored_context(id).await }
+        });
+        tokio::time::timeout(Duration::from_secs(15), gate.entered()).await?;
+        assert_eq!(
+            services.control_status(&pipeline.session_id)?.phase,
+            SessionControlPhase::Pausing
+        );
+        assert!(services.control_resume(&pipeline.session_id).is_err());
+        observer.abort();
+        assert!(observer.await.unwrap_err().is_cancelled());
+        let close = services.release_session(&pipeline.session_id);
+        tokio::pin!(close);
+        assert!(futures::poll!(close.as_mut()).is_pending());
+        gate.release();
+        tokio::time::timeout(Duration::from_secs(15), close).await?;
+        let after = pipeline.session().await?;
+        let summary = after
+            .conversation
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|message| message.is_compaction_summary())
+            .unwrap();
+        assert_eq!(summary.as_concat_text(), "observer summary");
+        assert!(summary
+            .metadata
+            .operation_note("compaction", "lineage")
+            .is_some());
+        assert_eq!(api.call_count(), 1);
+        let status = services.control_status(&pipeline.session_id)?;
+        assert_eq!(status.phase, SessionControlPhase::Paused);
+        assert!(status.detail.is_none());
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn native_cancellation_settles_after_admitted_management_compaction() -> Result<()> {
+        let (pipeline, api) = test_pipeline().await?;
+        let services = pipeline.services().await.clone();
+        let ordinary = api
+            .on("cancelled original task")
+            .hold_reply("admitted ordinary response");
+        let summary = api
+            .on(SUMMARIZE_HISTORY)
+            .hold_reply("summary before cancellation");
+        let _ordinary_release = Release(ordinary.clone());
+        let _summary_release = Release(summary.clone());
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let _cancel_on_drop = cancel.clone().drop_guard();
+        let original = tokio::spawn({
+            let services = services.clone();
+            let id = pipeline.session_id.clone();
+            let cancel = cancel.clone();
+            async move {
+                services
+                    .reply(
+                        Message::user().with_text("cancelled original task"),
+                        SessionConfig {
+                            id,
+                            schedule_id: None,
+                            max_turns: Some(3),
+                        },
+                        Some(cancel),
+                    )
+                    .await?
+                    .try_collect::<Vec<_>>()
+                    .await
+            }
+        });
+        tokio::pin!(original);
+        tokio::time::timeout(Duration::from_secs(15), ordinary.entered()).await?;
+        services.control_pause(&pipeline.session_id)?;
+        ordinary.release();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while services.control_status(&pipeline.session_id)?.phase
+                != SessionControlPhase::Paused
+            {
+                tokio::task::yield_now().await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        let compact = tokio::spawn({
+            let services = services.clone();
+            let id = pipeline.session_id.clone();
+            async move { services.compact_stored_context(id).await }
+        });
+        tokio::time::timeout(Duration::from_secs(15), summary.entered()).await?;
+
+        cancel.cancel();
+        assert!(futures::poll!(original.as_mut()).is_pending());
+        summary.release();
+        let receipt = tokio::time::timeout(Duration::from_secs(15), compact).await???;
+        tokio::time::timeout(Duration::from_secs(15), original).await???;
+
+        let stored = pipeline
+            .session_manager
+            .read_stored_message(&pipeline.session_id, &receipt.reference)
+            .await?;
+        assert_eq!(
+            stored.message.as_concat_text(),
+            "summary before cancellation"
+        );
+        assert_eq!(
+            stored
+                .message
+                .metadata
+                .operation_note("compaction", "lineage")
+                .unwrap()["summary"],
+            receipt.reference
+        );
+        let after = pipeline.session().await?;
+        assert_eq!(
+            after
+                .conversation
+                .unwrap()
+                .iter()
+                .filter(|message| message.as_concat_text() == "admitted ordinary response")
+                .count(),
+            1
+        );
+        assert_eq!(api.call_count(), 2);
+        assert_eq!(pipeline.calculator_total(), 0);
+        let status = services.control_status(&pipeline.session_id)?;
+        assert_eq!(status.phase, SessionControlPhase::Paused);
+        assert!(status.detail.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn management_checks_pending_delegates_before_the_latest_kickoff() -> Result<()> {
+        let (pipeline, api) = test_pipeline().await?;
+        let child = pipeline
+            .session_manager
+            .create_session(
+                pipeline.working_dir().to_path_buf(),
+                "queued child".into(),
+                SessionType::SubAgent,
+                crate::config::GooseMode::Auto,
+            )
+            .await?;
+        pipeline
+            .session_manager
+            .update(&child.id)
+            .parent_session_id(Some(pipeline.session_id.clone()))
+            .apply()
+            .await?;
+        let result = CallToolResult::success(vec![]).with_meta(Some(rmcp::model::MetaObject(
+            serde_json::json!({"foreground_subagent": true, "subagent_session_id": child.id})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )));
+        pipeline
+            .seed([
+                Message::user().with_text("earlier native kickoff"),
+                Message::user().with_tool_response("delegate", Ok(result)),
+                Message::user().with_text("newer native kickoff"),
+            ])
+            .await?;
+        let services = paused(&pipeline).await?;
+        let error = services
+            .compact_stored_context(pipeline.session_id.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(ContextCompactionError::PendingDelegates)
+        ));
+        assert_eq!(api.call_count(), 0);
+        assert!(pipeline
+            .session_manager
+            .get_session(&child.id, true)
+            .await?
+            .conversation
+            .unwrap()
+            .is_empty());
+        services.control_resume(&pipeline.session_id)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn management_confirmed_rollback_keeps_pause_healthy_and_retains_billing() -> Result<()> {
+        let (pipeline, api) = test_pipeline().await?;
+        pipeline
+            .seed([Message::user().with_text("rollback task")])
+            .await?;
+        let before = pipeline.session().await?;
+        let services = paused(&pipeline).await?;
+        let pool = pipeline.session_manager.storage().pool().await?;
+        sqlx::query("CREATE TRIGGER refuse_compaction_insert BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT, 'summary publication refused'); END").execute(pool).await?;
+        api.on(SUMMARIZE_HISTORY).reply("rolled-back summary");
+
+        let error = services
+            .compact_stored_context(pipeline.session_id.clone())
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(CompactionFailure::NotCommitted(_))
+        ));
+        let after = pipeline.session().await?;
+        assert_eq!(after.conversation, before.conversation);
+        assert_eq!(
+            after.stored_message_references,
+            before.stored_message_references
+        );
+        assert_eq!(after.usage, before.usage);
+        assert_eq!(
+            after.accumulated_usage.output_tokens,
+            Some("rolled-back summary".chars().count() as i64)
+        );
+        let status = services.control_status(&pipeline.session_id)?;
+        assert_eq!(status.phase, SessionControlPhase::Paused);
+        assert!(status.detail.is_none());
+        services.control_resume(&pipeline.session_id)?;
+        assert_eq!(api.call_count(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn management_unknown_publication_preserves_history_and_latches_incomplete() -> Result<()>
+    {
+        let (pipeline, api) = test_pipeline().await?;
+        pipeline
+            .seed([Message::user().with_text("commit failure task")])
+            .await?;
+        pipeline
+            .session_manager
+            .update(&pipeline.session_id)
+            .usage(ProviderTokenUsage::new(Some(9_000), None, Some(9_000)))
+            .apply()
+            .await?;
+        let before = pipeline.session().await?;
+        let services = paused(&pipeline).await?;
+        let pool = pipeline.session_manager.storage().pool().await?;
+        sqlx::query("CREATE TABLE compaction_commit_failure (parent TEXT REFERENCES sessions(id) DEFERRABLE INITIALLY DEFERRED)").execute(pool).await?;
+        sqlx::query("CREATE TRIGGER fail_compaction_commit AFTER UPDATE OF total_tokens ON sessions WHEN NEW.total_tokens IS NOT OLD.total_tokens BEGIN INSERT INTO compaction_commit_failure VALUES ('absent'); END").execute(pool).await?;
+        api.on(SUMMARIZE_HISTORY).reply("uncommitted summary");
+
+        let error = services
+            .compact_stored_context(pipeline.session_id.clone())
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(CompactionFailure::Unsettled { .. })
+        ));
+        let after = pipeline.session().await?;
+        assert_eq!(after.conversation, before.conversation);
+        assert_eq!(
+            after.stored_message_references,
+            before.stored_message_references
+        );
+        assert_eq!(after.usage, before.usage);
+        assert_eq!(
+            after.accumulated_usage.output_tokens,
+            Some("uncommitted summary".chars().count() as i64)
+        );
+        assert!(services
+            .control_status(&pipeline.session_id)?
+            .detail
+            .is_some());
+        assert!(services.control_resume(&pipeline.session_id).is_err());
+        assert_eq!(api.call_count(), 1);
+        Ok(())
+    }
 }

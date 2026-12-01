@@ -430,6 +430,91 @@ async fn pause_waits_for_admitted_steer_and_post_tool_hooks() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn active_run_resumes_from_compacted_context_without_repeating_its_tool() -> Result<()> {
+    const SUMMARIZE_HISTORY: &str = "Please summarize the conversation history";
+    const SUMMARY: &str = "The calculator already added seven; report completion.";
+    let (hooks, release) = blocking_hook("PostToolUse")?;
+    let (pipeline, api) = test_pipeline().await?;
+    let pipeline = pipeline.with_hook_manager(hooks.hook_manager());
+    let services = pipeline.services().await.clone();
+    let control = services.runtime.ensure_control(&pipeline.session_id);
+    api.on("compact this active task")
+        .call(ADD, value(7))
+        .times(1);
+    api.on(SUMMARIZE_HISTORY).reply(SUMMARY).times(1);
+    api.on(SUMMARY).reply("finished from compacted context");
+    let cancel = CancellationToken::new();
+    let _cancel_on_drop = cancel.clone().drop_guard();
+    let reply = start_reply(
+        services.clone(),
+        pipeline.session_id.clone(),
+        "compact this active task",
+        cancel,
+    );
+
+    observed(|| hooks.path().join("entered").exists()).await;
+    assert_eq!(pipeline.calculator_total(), 7);
+    assert_eq!(hooks.payloads().len(), 1);
+    services.control_pause(&pipeline.session_id)?;
+    assert_eq!(
+        services.control_status(&pipeline.session_id)?.phase,
+        SessionControlPhase::Pausing
+    );
+    drop(release);
+    observed(|| control.snapshot(&pipeline.session_id, None).phase == SessionControlPhase::Paused)
+        .await;
+    assert!(
+        !reply.is_finished(),
+        "the original native turn remains held"
+    );
+    assert_eq!(api.call_count(), 1);
+
+    let receipt = services
+        .compact_stored_context(pipeline.session_id.clone())
+        .await?;
+    assert!(!reply.is_finished(), "compaction must not release the turn");
+    assert_eq!(api.call_count(), 2);
+    let summary = pipeline
+        .session_manager
+        .read_stored_message(&pipeline.session_id, &receipt.reference)
+        .await?;
+    assert!(summary.message.is_compaction_summary());
+    assert_eq!(summary.message.as_concat_text(), SUMMARY);
+    assert_eq!(
+        services.control_status(&pipeline.session_id)?.phase,
+        SessionControlPhase::Paused
+    );
+
+    services.control_resume(&pipeline.session_id)?;
+    tokio::time::timeout(Duration::from_secs(10), reply).await???;
+    let calls = api.calls();
+    assert_eq!(calls.len(), 3);
+    assert!(calls[1].input_contains(SUMMARIZE_HISTORY));
+    assert!(calls[1].system_contains("result: 7"));
+    assert!(calls[2].input_contains(SUMMARY));
+    assert!(!calls[2].input_contains("result: 7"));
+    assert!(!calls[2].system_contains("result: 7"));
+    assert_eq!(pipeline.calculator_total(), 7);
+    assert_eq!(hooks.payloads().len(), 1);
+    assert_eq!(
+        pipeline
+            .session()
+            .await?
+            .conversation
+            .unwrap()
+            .last()
+            .unwrap()
+            .as_concat_text(),
+        "finished from compacted context"
+    );
+    let status = services.control_status(&pipeline.session_id)?;
+    assert_eq!(status.phase, SessionControlPhase::Running);
+    assert!(status.detail.is_none());
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn abandoned_reply_cannot_be_reenabled_by_native_release_and_reopen() -> Result<()> {
     let (pipeline, api) = test_pipeline().await?;

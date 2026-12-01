@@ -873,6 +873,29 @@ load/reconfiguration after edit completion, including after a lost response. Edi
 does not recalculate summaries, roll back external effects or provide immutable
 reads.
 
+The internal Rust service `compact_stored_context` supports whole-context
+compaction at an acknowledged healthy pause. It uses native automatic-style
+summary, continuation, task-copy and turn-context preservation. Open internal
+tool calls refuse compaction in the native kickoff scope, or the whole history
+when no kickoff exists. Pending foreground delegates use native scheduling's
+full-history query. Externally executed requests do not block this check;
+providers owning hidden effective context refuse the operation.
+
+Status reports `pausing` with `context compaction in progress` while the
+process-owned operation settles. Resume refuses, and close and cancellation
+finalization wait. Observer loss before admission skips work; afterward the
+operation finishes. Success returns the new summary occurrence and actual
+ordered summarizer input references, leaves pause requested and retains
+confirmation caches. It runs no ordinary agent step, hooks or tools.
+Session opening and confirmation submission wait for the operation, including
+its provider call, under the existing lifetime/submission locks.
+
+Billable summarization usage is recorded independently before publication.
+The summary, visibility changes and prepared retained-context usage publish in
+one transaction. Confirmed rollback preserves healthy pause and the billable
+record; unknown publication settlement or abandoned ownership retains incomplete
+settlement until process replacement. This internal service adds no ACP method.
+
 :::info
 This command is automatically invoked by ACP-compatible clients and is not typically run directly by users. The client manages the lifecycle of the `goose acp` process. See [Set up goose in Zed](/docs/guides/zed) for an editor setup example, or [Build an app with goose](/docs/gdk/acp) to create your own client.
 :::

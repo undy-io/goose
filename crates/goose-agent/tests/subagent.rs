@@ -10,7 +10,10 @@ use goose_agent::events::AgentEvent;
 use goose_agent::operation::{
     ConversationEffect, Emitter, Operation, OperationResult, OperationStream,
 };
-use goose_agent::subagent::{SubagentOperation, SubagentOutcome, SubagentRunner, SubagentUpdate};
+use goose_agent::subagent::{
+    pending_subagent_session_ids, SubagentOperation, SubagentOutcome, SubagentRunner,
+    SubagentUpdate,
+};
 use goose_provider_types::conversation::{message::Message, Conversation};
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -463,6 +466,14 @@ async fn a_failed_subagent_started_again_runs_until_it_finishes() {
     assert!(run_once(&operation, &messages).await.is_empty());
 
     messages.push(start(&["x"]));
+    assert_eq!(
+        pending_subagent_session_ids(
+            runner.as_ref(),
+            &Parent,
+            &Conversation::new_unvalidated(messages.clone()),
+        ),
+        ["x"]
+    );
     runner.finished("x", SubagentOutcome::Completed("done".into()));
     let delivered = run_once(&operation, &messages).await;
     assert_eq!(texts(&delivered), ["Subagent x completed: done"]);
@@ -490,6 +501,15 @@ async fn reads_the_notes_goose_saves_today() {
 
     let runner = Arc::new(FakeRunner::default());
     runner.finished("c", SubagentOutcome::Completed("c done".into()));
+    assert_eq!(
+        pending_subagent_session_ids(
+            runner.as_ref(),
+            &Parent,
+            &Conversation::new_unvalidated(messages.clone()),
+        ),
+        ["c"]
+    );
+    assert!(runner.started().is_empty());
     let delivered = run_once(&operation(&runner), &messages).await;
 
     assert_eq!(texts(&delivered), ["Subagent c completed: c done"]);
@@ -604,10 +624,26 @@ async fn concurrency_limit_queues_subagents_until_a_slot_is_available() {
 
     interrupt(&operation, &messages);
     assert_eq!(runner.started(), ["a", "b"]);
+    assert_eq!(
+        pending_subagent_session_ids(
+            runner.as_ref(),
+            &Parent,
+            &Conversation::new_unvalidated(messages.clone()),
+        ),
+        ["a", "b", "c"]
+    );
 
     b.finish(SubagentOutcome::Failed("boom".into()));
     messages.extend(run_once(&operation, &messages).await);
     assert_eq!(runner.started(), ["a", "b"]);
+    assert_eq!(
+        pending_subagent_session_ids(
+            runner.as_ref(),
+            &Parent,
+            &Conversation::new_unvalidated(messages.clone()),
+        ),
+        ["a", "c"]
+    );
 
     interrupt(&operation, &messages);
     assert_eq!(runner.started(), ["a", "b", "c"]);

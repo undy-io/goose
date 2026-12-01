@@ -43,13 +43,7 @@ impl MachineEffect for GooseEffect {
             GooseEffect::Conversation(effect) => effect.ensure_message_ids(),
             GooseEffect::CompactConversation { write, .. }
             | GooseEffect::CompactToolPair(write) => {
-                for message in
-                    &mut write.conversation.messages_mut()[write.original_references.len()..]
-                {
-                    if message.id.is_none() {
-                        message.id = Some(format!("msg_{}", uuid::Uuid::new_v4()));
-                    }
-                }
+                write.ensure_output_message_ids();
             }
             _ => {}
         }

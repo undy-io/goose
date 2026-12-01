@@ -5,6 +5,28 @@ use goose_sdk_types::custom_requests::{SessionControlPhase, SessionControlRespon
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+#[derive(Clone, Copy)]
+pub(crate) enum PausedMutationKind {
+    Edit,
+    Compact,
+}
+
+impl PausedMutationKind {
+    fn description(self) -> &'static str {
+        match self {
+            Self::Edit => "context edit",
+            Self::Compact => "context compaction",
+        }
+    }
+
+    fn pause_requirement(self) -> &'static str {
+        match self {
+            Self::Edit => "context edits require an acknowledged pause",
+            Self::Compact => "context compaction requires an acknowledged pause",
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     retired: bool,
@@ -13,7 +35,7 @@ struct State {
     executing: bool,
     boundary: bool,
     admitted: usize,
-    editing: bool,
+    mutation: Option<PausedMutationKind>,
     incomplete: Option<String>,
 }
 
@@ -23,7 +45,7 @@ impl State {
             || self.held_input
             || self.executing
             || self.admitted != 0
-            || self.editing
+            || self.mutation.is_some()
             || self.incomplete.is_some()
     }
 }
@@ -52,7 +74,7 @@ impl SessionControl {
         active_run_id: Option<String>,
     ) -> SessionControlResponse {
         let state = self.state.lock().expect("session control poisoned");
-        let phase = if state.incomplete.is_some() || state.editing {
+        let phase = if state.incomplete.is_some() || state.mutation.is_some() {
             SessionControlPhase::Pausing
         } else if !state.pause_requested {
             SessionControlPhase::Running
@@ -66,10 +88,11 @@ impl SessionControl {
             phase,
             active_run_id,
             held_input: state.held_input,
-            detail: state
-                .incomplete
-                .clone()
-                .or_else(|| state.editing.then(|| "context edit in progress".to_owned())),
+            detail: state.incomplete.clone().or_else(|| {
+                state
+                    .mutation
+                    .map(|kind| format!("{} in progress", kind.description()))
+            }),
         }
     }
 
@@ -85,8 +108,8 @@ impl SessionControl {
     pub(crate) fn resume(&self) -> Result<()> {
         let mut state = self.state.lock().expect("session control poisoned");
         Self::healthy(&state)?;
-        if state.editing {
-            return Err(anyhow!("context edit is in progress"));
+        if let Some(kind) = state.mutation {
+            return Err(anyhow!("{} is in progress", kind.description()));
         }
         state.pause_requested = false;
         drop(state);
@@ -163,23 +186,27 @@ impl SessionControl {
         Ok(AdmittedWork(Some(self.clone())))
     }
 
-    pub(crate) fn try_edit(
+    pub(crate) fn try_mutation(
         self: &Arc<Self>,
+        kind: PausedMutationKind,
         observer_live: impl FnOnce() -> bool,
-    ) -> Result<Option<EditGuard>> {
+    ) -> Result<Option<PausedMutationGuard>> {
         let mut state = self.state.lock().expect("session control poisoned");
         if !observer_live() {
             return Ok(None);
         }
         Self::healthy(&state)?;
-        if state.editing {
-            return Err(anyhow!("context edit is in progress"));
+        if let Some(active) = state.mutation {
+            return Err(anyhow!("{} is in progress", active.description()));
         }
         if !state.pause_requested || !state.boundary || state.admitted != 0 {
-            return Err(anyhow!("context edits require an acknowledged pause"));
+            return Err(anyhow!(kind.pause_requirement()));
         }
-        state.editing = true;
-        Ok(Some(EditGuard(Some(self.clone()))))
+        state.mutation = Some(kind);
+        Ok(Some(PausedMutationGuard {
+            control: Some(self.clone()),
+            kind,
+        }))
     }
 
     pub(crate) async fn terminal_settlement(self: &Arc<Self>) -> AdmittedWork {
@@ -190,7 +217,7 @@ impl SessionControl {
             {
                 let mut state = self.state.lock().expect("session control poisoned");
                 state.boundary = false;
-                if !state.editing {
+                if state.mutation.is_none() {
                     state.admitted += 1;
                     return AdmittedWork(Some(self.clone()));
                 }
@@ -256,7 +283,7 @@ impl SessionControl {
                 .get_or_insert_with(|| "native session released before execution settled".into());
         }
         let retain = state.pause_requested
-            || state.editing
+            || state.mutation.is_some()
             || state.held_input
             || state.incomplete.is_some()
             || native_active();
@@ -269,13 +296,16 @@ impl SessionControl {
     }
 }
 
-pub(crate) struct EditGuard(Option<Arc<SessionControl>>);
+pub(crate) struct PausedMutationGuard {
+    control: Option<Arc<SessionControl>>,
+    kind: PausedMutationKind,
+}
 
-impl EditGuard {
+impl PausedMutationGuard {
     fn settle(&mut self, failure: Option<&str>) {
-        if let Some(control) = self.0.take() {
+        if let Some(control) = self.control.take() {
             let mut state = control.state.lock().expect("session control poisoned");
-            state.editing = false;
+            state.mutation = None;
             if let Some(detail) = failure {
                 state.incomplete.get_or_insert_with(|| detail.into());
             }
@@ -293,9 +323,12 @@ impl EditGuard {
     }
 }
 
-impl Drop for EditGuard {
+impl Drop for PausedMutationGuard {
     fn drop(&mut self) {
-        self.settle(Some("context edit abandoned before settlement"));
+        self.settle(Some(&format!(
+            "{} abandoned before settlement",
+            self.kind.description()
+        )));
     }
 }
 
@@ -544,20 +577,31 @@ mod tests {
     #[test]
     fn context_edit_requires_settled_pause_and_is_not_native_admitted_work() {
         let control = Arc::new(SessionControl::default());
-        assert!(control.try_edit(|| true).is_err());
+        assert!(control
+            .try_mutation(PausedMutationKind::Edit, || true)
+            .is_err());
         let execution = control.begin_execution();
         let work = execution.try_step().unwrap().unwrap();
         control.request_pause(|| false).unwrap();
-        assert!(control.try_edit(|| true).is_err());
+        assert!(control
+            .try_mutation(PausedMutationKind::Edit, || true)
+            .is_err());
         execution.boundary(&CancellationToken::new());
-        assert!(control.try_edit(|| true).is_err());
+        assert!(control
+            .try_mutation(PausedMutationKind::Edit, || true)
+            .is_err());
         work.complete();
-        let edit = control.try_edit(|| true).unwrap().unwrap();
+        let edit = control
+            .try_mutation(PausedMutationKind::Edit, || true)
+            .unwrap()
+            .unwrap();
         let status = control.snapshot("session", None);
         assert_eq!(status.phase, SessionControlPhase::Pausing);
         assert_eq!(status.detail.as_deref(), Some("context edit in progress"));
         assert!(control.resume().is_err());
-        assert!(control.try_edit(|| true).is_err());
+        assert!(control
+            .try_mutation(PausedMutationKind::Edit, || true)
+            .is_err());
         edit.complete();
         assert_eq!(
             control.snapshot("session", None).phase,
@@ -590,7 +634,9 @@ mod tests {
             entry
                 .recv_timeout(std::time::Duration::from_secs(10))
                 .unwrap();
-            let edit = scope.spawn(move || control.try_edit(|| !sender.is_closed()));
+            let edit = scope.spawn(move || {
+                control.try_mutation(PausedMutationKind::Edit, || !sender.is_closed())
+            });
             drop(receiver);
             release.send(()).unwrap();
             native.join().unwrap();
@@ -608,7 +654,10 @@ mod tests {
         let execution = control.begin_execution();
         control.request_pause(|| false).unwrap();
         execution.boundary(&CancellationToken::new());
-        let edit = control.try_edit(|| true).unwrap().unwrap();
+        let edit = control
+            .try_mutation(PausedMutationKind::Edit, || true)
+            .unwrap()
+            .unwrap();
         let cancel = CancellationToken::new();
         control.begin_settlement(|| cancel.cancel());
         {
@@ -621,11 +670,17 @@ mod tests {
         assert!(futures::poll!(settlement.as_mut()).is_pending());
         edit.complete();
         let settlement = settlement.await;
-        assert!(control.try_edit(|| true).is_err());
+        assert!(control
+            .try_mutation(PausedMutationKind::Edit, || true)
+            .is_err());
         settlement.complete();
         execution.complete();
         assert!(control.snapshot("session", None).detail.is_none());
-        control.try_edit(|| true).unwrap().unwrap().complete();
+        control
+            .try_mutation(PausedMutationKind::Edit, || true)
+            .unwrap()
+            .unwrap()
+            .complete();
         control.resume().unwrap();
 
         let control = Arc::new(SessionControl::default());
@@ -640,11 +695,74 @@ mod tests {
         assert!(control.resume().is_err());
     }
 
+    #[tokio::test]
+    async fn compaction_blocks_resume_and_terminal_work_until_settled() {
+        let control = Arc::new(SessionControl::default());
+        let execution = control.begin_execution();
+        control.request_pause(|| false).unwrap();
+        execution.boundary(&CancellationToken::new());
+        let reserve = || {
+            control
+                .try_mutation(PausedMutationKind::Compact, || true)
+                .unwrap()
+                .unwrap()
+        };
+        let compact = reserve();
+        let status = control.snapshot("session", None);
+        assert_eq!(status.phase, SessionControlPhase::Pausing);
+        assert_eq!(
+            status.detail.as_deref(),
+            Some("context compaction in progress")
+        );
+        assert!(control.resume().is_err());
+        assert!(control
+            .try_mutation(PausedMutationKind::Edit, || true)
+            .is_err());
+        let terminal = control.terminal_settlement();
+        tokio::pin!(terminal);
+        assert!(futures::poll!(terminal.as_mut()).is_pending());
+        compact.complete();
+        terminal.await.complete();
+        execution.complete();
+        assert_eq!(
+            control.snapshot("session", None).phase,
+            SessionControlPhase::Paused
+        );
+
+        let compact = reserve();
+        control.mark_incomplete("prior native failure");
+        compact.fail("compaction failed");
+        assert_eq!(
+            control.snapshot("session", None).detail.as_deref(),
+            Some("prior native failure")
+        );
+        assert!(control.resume().is_err());
+
+        let control = Arc::new(SessionControl::default());
+        control.request_pause(|| false).unwrap();
+        drop(
+            control
+                .try_mutation(PausedMutationKind::Compact, || true)
+                .unwrap()
+                .unwrap(),
+        );
+        assert_eq!(
+            control.snapshot("session", None).detail.as_deref(),
+            Some("context compaction abandoned before settlement")
+        );
+        assert!(control.resume().is_err());
+    }
+
     #[test]
     fn abandoned_edits_fail_closed_and_settled_edits_preserve_native_failure() {
         let control = Arc::new(SessionControl::default());
         control.request_pause(|| false).unwrap();
-        drop(control.try_edit(|| true).unwrap().unwrap());
+        drop(
+            control
+                .try_mutation(PausedMutationKind::Edit, || true)
+                .unwrap()
+                .unwrap(),
+        );
         assert_eq!(
             control.snapshot("session", None).detail.as_deref(),
             Some("context edit abandoned before settlement")
@@ -653,7 +771,10 @@ mod tests {
 
         let control = Arc::new(SessionControl::default());
         control.request_pause(|| false).unwrap();
-        let edit = control.try_edit(|| true).unwrap().unwrap();
+        let edit = control
+            .try_mutation(PausedMutationKind::Edit, || true)
+            .unwrap()
+            .unwrap();
         control.mark_incomplete("native settlement failed");
         edit.complete();
         assert_eq!(

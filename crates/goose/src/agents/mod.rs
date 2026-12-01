@@ -1,5 +1,6 @@
 mod active_run;
 pub mod container;
+mod context_compaction;
 mod context_edit;
 pub mod context_report;
 pub mod delegation_profile;
@@ -41,6 +42,7 @@ pub mod validate_extensions;
 pub use active_run::ActiveRunRegistry;
 pub(crate) use active_run::StartRunError;
 pub use container::Container;
+pub use context_compaction::ContextCompactionError;
 pub use context_edit::ContextEditControlError;
 pub use delegation_profile::{DelegationProfileBinding, DelegationProfileCatalog};
 pub use execute_commands::{context_management_unsupported_message, COMPACT_TRIGGERS};

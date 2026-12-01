@@ -1,12 +1,14 @@
 use goose_agent::{
     operation::{ConversationEffect, Emitter, Operation, OperationResult, RunStatus},
-    tool_call_state::EXECUTABLE_KEY,
+    tool_approval::confirmation_response_message,
+    tool_call_state::{has_open_tool_calls, EXECUTABLE_KEY},
     unhandled_tool_calls::UnhandledToolCallsOperation,
 };
 use goose_provider_types::conversation::{
     message::{Message, MessageContent, TOOL_META_EXTERNAL_DISPATCH_KEY},
     Conversation,
 };
+use goose_provider_types::permission::Permission;
 use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -99,6 +101,28 @@ fn not_handled(id: &str) -> (String, String) {
     )
 }
 
+#[test]
+fn open_calls_remain_pending_until_their_tool_response() {
+    for mut messages in [
+        vec![call("pending", None)],
+        vec![marked_call("pending", true)],
+        vec![marked_call("pending", false)],
+        vec![
+            marked_call("pending", false),
+            confirmation_request("pending"),
+        ],
+        vec![
+            marked_call("pending", false),
+            confirmation_request("pending"),
+            confirmation_response_message("pending", Permission::AllowOnce),
+        ],
+    ] {
+        assert!(has_open_tool_calls(&messages));
+        messages.push(tool_responses(&["pending"]));
+        assert!(!has_open_tool_calls(&messages));
+    }
+}
+
 #[tokio::test]
 async fn pauses_when_every_open_call_is_waiting() {
     let outcome = run(vec![
@@ -139,7 +163,7 @@ async fn responds_to_open_calls_that_are_not_awaiting_confirmation() {
 
 #[tokio::test]
 async fn does_nothing_when_no_call_is_open() {
-    let outcome = run(vec![
+    let messages = vec![
         kickoff(),
         marked_call("a", true),
         tool_responses(&["a"]),
@@ -147,8 +171,10 @@ async fn does_nothing_when_no_call_is_open() {
             "external",
             Some(json!({ TOOL_META_EXTERNAL_DISPATCH_KEY: true })),
         ),
-    ])
-    .await;
+    ];
+    assert!(!has_open_tool_calls(&[]));
+    assert!(!has_open_tool_calls(&messages));
+    let outcome = run(messages).await;
 
     assert!(outcome.status.is_none());
 }

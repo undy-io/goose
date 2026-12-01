@@ -1,0 +1,280 @@
+use std::sync::Arc;
+
+use anyhow::{anyhow, Result};
+use goose_agent::subagent::pending_subagent_session_ids;
+use goose_agent::tool_call_state::has_open_tool_calls;
+use goose_providers::conversation::token_usage::Usage;
+use tokio::sync::oneshot;
+
+use super::session_control::PausedMutationKind;
+use super::state_machine::messages_since_kickoff;
+use super::subagent_handler::ForegroundSubagentRunner;
+use super::StateMachineServices;
+use crate::context_mgmt::compact_messages;
+use crate::conversation::message::MessageUsage;
+use crate::providers::canonical_cost::enrich_usage_cost;
+use crate::session::{
+    CompactionFailure, CompactionKind, CompactionWrite, StoredContextCompactionOutcome,
+};
+
+#[derive(Debug, thiserror::Error)]
+pub enum ContextCompactionError {
+    #[error(transparent)]
+    Control(anyhow::Error),
+    #[error("context compaction requires all internal tool requests to be answered")]
+    PendingTools,
+    #[error("context compaction requires foreground delegates to finish")]
+    PendingDelegates,
+    #[error("the selected provider manages its own effective context")]
+    ProviderContext,
+}
+
+impl StateMachineServices {
+    /// Unstable native operation. Requires live ownership and an acknowledged pause.
+    pub async fn compact_stored_context(
+        self: &Arc<Self>,
+        session_id: String,
+    ) -> Result<StoredContextCompactionOutcome> {
+        let (sender, receiver) = oneshot::channel();
+        let services = self.clone();
+        tokio::spawn(async move { services.context_compaction_task(session_id, sender).await });
+        receiver
+            .await
+            .map_err(|_| anyhow!("context compaction task ended before reporting settlement"))?
+    }
+
+    async fn context_compaction_task(
+        self: Arc<Self>,
+        session_id: String,
+        mut sender: oneshot::Sender<Result<StoredContextCompactionOutcome>>,
+    ) {
+        let _lifetime = tokio::select! {
+            _ = sender.closed() => return,
+            guard = self.runtime.lock_lifetime(&session_id) => guard,
+        };
+        if let Err(error) = self.runtime.with_owned_control(&session_id, |_| Ok(())) {
+            let _ = sender.send(Err(ContextCompactionError::Control(error).into()));
+            return;
+        }
+        let confirmations = self.runtime.confirmations.session(&session_id);
+        let _submission = tokio::select! {
+            _ = sender.closed() => return,
+            guard = confirmations.confirmation_submission_lock.lock() => guard,
+        };
+        let reservation = self.runtime.with_owned_control(&session_id, |control| {
+            control.try_mutation(PausedMutationKind::Compact, || !sender.is_closed())
+        });
+        let reservation = match reservation {
+            Ok(Some(guard)) => guard,
+            Ok(None) => return,
+            Err(error) => {
+                let _ = sender.send(Err(ContextCompactionError::Control(error).into()));
+                return;
+            }
+        };
+        let result = self.prepare_and_compact(&session_id).await;
+        if matches!(
+            result.as_ref().err().and_then(|e| e.downcast_ref()),
+            Some(CompactionFailure::Unsettled { .. })
+        ) {
+            reservation.fail("context compaction settlement incomplete");
+        } else {
+            reservation.complete();
+        }
+        let _ = sender.send(result);
+    }
+
+    async fn prepare_and_compact(
+        self: &Arc<Self>,
+        session_id: &str,
+    ) -> Result<StoredContextCompactionOutcome> {
+        let session = self.session_manager.get_session(session_id, true).await?;
+        let conversation = session
+            .conversation
+            .as_ref()
+            .ok_or_else(|| anyhow!("session conversation not loaded"))?;
+        let original_references = session.stored_message_references(conversation)?.to_vec();
+        let scope = messages_since_kickoff(conversation).unwrap_or(conversation.messages());
+        if has_open_tool_calls(scope) {
+            return Err(ContextCompactionError::PendingTools.into());
+        }
+        let runner = ForegroundSubagentRunner::new(self.clone());
+        if !pending_subagent_session_ids(&runner, &session, conversation).is_empty() {
+            return Err(ContextCompactionError::PendingDelegates.into());
+        }
+        let provider = self.provider(session_id).await?;
+        let model = self.effective_model_config_for_session(session_id).await?;
+        if provider.manages_own_context() {
+            return Err(ContextCompactionError::ProviderContext.into());
+        }
+        let result =
+            compact_messages(provider.as_ref(), &model, session_id, conversation, false).await?;
+        let mut write = CompactionWrite {
+            input_references: result
+                .input_indices
+                .iter()
+                .map(|&i| original_references[i])
+                .collect(),
+            original_references,
+            conversation: result.conversation,
+            summary_index: result.summary_index,
+            kind: CompactionKind::Management,
+        };
+        write.ensure_output_message_ids();
+        let mut usage = result.usage;
+        enrich_usage_cost(session.provider_name.as_deref(), &mut usage);
+        self.session_manager
+            .record_usage_metrics(
+                session_id,
+                session.schedule_id,
+                session.usage,
+                &usage.model,
+                &MessageUsage::from_provider_usage(&usage, true),
+            )
+            .await?;
+        Ok(self
+            .session_manager
+            .save_managed_compaction(
+                session_id,
+                &mut write,
+                Usage::new(
+                    Some(result.retained_context_tokens),
+                    None,
+                    Some(result.retained_context_tokens),
+                ),
+            )
+            .await?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agents::{GoosePlatform, StateMachineServicesConfig};
+    use crate::config::{permission::PermissionManager, GooseMode};
+    use crate::conversation::message::Message;
+    use crate::session::{SessionManager, SessionType};
+    use rmcp::model::{CallToolResult, ContentBlock, MetaObject};
+
+    async fn fixture() -> (tempfile::TempDir, Arc<StateMachineServices>, String) {
+        let root = tempfile::tempdir().unwrap();
+        let manager = Arc::new(SessionManager::new(root.path().to_owned()));
+        let session = manager
+            .create_session(
+                root.path().to_owned(),
+                "compact ownership".into(),
+                SessionType::User,
+                GooseMode::Auto,
+            )
+            .await
+            .unwrap();
+        let services = StateMachineServices::with_config(StateMachineServicesConfig::new(
+            manager,
+            PermissionManager::instance(),
+            None,
+            true,
+            GoosePlatform::GooseCli,
+        ));
+        services.touch_session(&session.id).await;
+        services.control_pause(&session.id).unwrap();
+        (root, services, session.id)
+    }
+
+    #[tokio::test]
+    async fn admission_loss_and_preparation_failure_leave_pause_healthy() {
+        let (_root, services, id) = fixture().await;
+        let lifetime = services.runtime.lock_lifetime(&id).await;
+        let (sender, receiver) = oneshot::channel();
+        let task = services.clone().context_compaction_task(id.clone(), sender);
+        tokio::pin!(task);
+        assert!(futures::poll!(task.as_mut()).is_pending());
+        drop(receiver);
+        task.await;
+        drop(lifetime);
+        // Empty context is eligible, but this fixture deliberately has no selected provider.
+        assert!(services.compact_stored_context(id.clone()).await.is_err());
+        assert!(services.control_status(&id).unwrap().detail.is_none());
+        services.control_resume(&id).unwrap();
+        assert!(services
+            .compact_stored_context(id.clone())
+            .await
+            .unwrap_err()
+            .downcast_ref::<ContextCompactionError>()
+            .is_some());
+        assert!(services.control_status(&id).unwrap().detail.is_none());
+        assert!(services
+            .compact_stored_context("unowned".into())
+            .await
+            .is_err());
+        assert!(services.control_status("unowned").is_err());
+    }
+
+    #[tokio::test]
+    async fn pending_native_delegate_refuses_without_provider_or_child_activation() {
+        let (_root, services, id) = fixture().await;
+        let result = CallToolResult::success(vec![ContentBlock::text("created")]).with_meta(Some(
+            MetaObject(
+                serde_json::json!({
+                    "foreground_subagent": true, "subagent_session_id": "not-loaded"
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            ),
+        ));
+        services
+            .session_manager
+            .add_message(
+                &id,
+                &Message::user().with_tool_response("delegate", Ok(result)),
+            )
+            .await
+            .unwrap();
+        let error = services
+            .compact_stored_context(id.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(ContextCompactionError::PendingDelegates)
+        ));
+        assert!(services.control_status("not-loaded").is_err());
+        assert!(services.control_status(&id).unwrap().detail.is_none());
+        services.control_resume(&id).unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropped_reserved_owner_latches_incomplete_without_losing_prior_reason() {
+        let (_root, services, id) = fixture().await;
+        let pool = services.session_manager.storage().pool().await.unwrap();
+        let mut held = Vec::new();
+        for _ in 0..pool.options().get_max_connections() {
+            held.push(pool.acquire().await.unwrap());
+        }
+        let (sender, _receiver) = oneshot::channel();
+        let task = tokio::spawn(services.clone().context_compaction_task(id.clone(), sender));
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while services.control_status(&id).unwrap().detail.as_deref()
+                != Some("context compaction in progress")
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(services.control_resume(&id).is_err());
+        services
+            .runtime
+            .control(&id)
+            .unwrap()
+            .mark_incomplete("earlier independent failure");
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        drop(held);
+        assert_eq!(
+            services.control_status(&id).unwrap().detail.as_deref(),
+            Some("earlier independent failure")
+        );
+        assert!(services.control_resume(&id).is_err());
+    }
+}

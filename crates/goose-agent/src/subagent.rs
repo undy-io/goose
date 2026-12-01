@@ -82,6 +82,28 @@ fn finished_subagent_session_ids(message: &Message) -> impl Iterator<Item = &str
     delivered.into_iter().chain(cancelled)
 }
 
+/// Returns child sessions still requested by the native conversation fold,
+/// preserving request order and observing saved outcome notes. This query does
+/// not load or start children; running children remain pending until recorded.
+pub fn pending_subagent_session_ids<S>(
+    runner: &dyn SubagentRunner<S>,
+    session: &S,
+    conversation: &Conversation,
+) -> Vec<String> {
+    let mut pending: Vec<String> = Vec::new();
+    for message in conversation.messages() {
+        for subagent_session_id in finished_subagent_session_ids(message) {
+            pending.retain(|pending_id| pending_id != subagent_session_id);
+        }
+        for subagent_session_id in runner.requested_subagent_session_ids(session, message) {
+            if !pending.contains(&subagent_session_id) {
+                pending.push(subagent_session_id);
+            }
+        }
+    }
+    pending
+}
+
 fn subagent_label(subagent_session_id: &str) -> String {
     format!("Subagent {subagent_session_id}")
 }
@@ -243,19 +265,7 @@ impl<S> SubagentOperation<S> {
     }
 
     fn pending_subagents(&self, session: &S, conversation: &Conversation) -> Vec<String> {
-        let mut pending: Vec<String> = Vec::new();
-        for message in conversation.messages() {
-            for subagent_session_id in finished_subagent_session_ids(message) {
-                pending.retain(|pending_id| pending_id != subagent_session_id);
-            }
-            for subagent_session_id in self.runner.requested_subagent_session_ids(session, message)
-            {
-                if !pending.contains(&subagent_session_id) {
-                    pending.push(subagent_session_id);
-                }
-            }
-        }
-        pending
+        pending_subagent_session_ids(self.runner.as_ref(), session, conversation)
     }
 
     fn deliver<E: From<Message>>(

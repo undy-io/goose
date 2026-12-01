@@ -76,6 +76,15 @@ pub(crate) fn tool_calls(messages: &[Message]) -> Vec<(&ToolRequest, ToolCallSta
         .collect()
 }
 
+/// Reports pending internal tool requests in the caller-supplied execution scope.
+/// Native approval decisions alone do not close a request; a tool response does.
+/// Requests already executed externally are excluded.
+pub fn has_open_tool_calls(messages: &[Message]) -> bool {
+    tool_calls(messages)
+        .into_iter()
+        .any(|(request, state)| state.is_open() && !request.was_executed_externally())
+}
+
 pub fn request_executable(request: &ToolRequest) -> Option<bool> {
     request
         .tool_meta
