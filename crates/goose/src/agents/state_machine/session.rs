@@ -5,7 +5,7 @@ use async_trait::async_trait;
 
 use crate::agents::session_control::ExecutionGuard;
 use crate::agents::state_machine::effects::GooseEffect;
-use crate::agents::state_machine::tool_hooks::{fire_post_tool_hooks, fire_pre_tool_hooks};
+use crate::agents::state_machine::tool_hooks::fire_post_tool_hooks;
 use crate::agents::state_machine::usage;
 use crate::agents::tool_snapshot::ToolSnapshot;
 use crate::agents::AgentEvent;
@@ -397,15 +397,6 @@ pub(crate) async fn run(
             Some(work) => work.check(result)?,
             None => result?,
         };
-        let pre_tool_hooks =
-            fire_pre_tool_hooks(hook_manager, tool_snapshot, &session, &result.effects);
-        if let Some(Some(denials)) = emit
-            .cancel_token()
-            .run_until_cancelled(pre_tool_hooks)
-            .await
-        {
-            result.effects.push(emit.message(denials).into());
-        }
         let applied = machine
             .apply(&runtime, &session, &mut result.effects, emit)
             .await;
@@ -420,13 +411,25 @@ pub(crate) async fn run(
             break;
         }
     }
-    // Terminal steps bypass the next loop boundary, including cancellation.
-    if let Some((execution, subagents)) = controlled {
-        if execution.control().is_pause_requested() || !emit.cancel_token().is_cancelled() {
-            settle_subagents(machine, &runtime, session_id, emit, execution, subagents).await?;
+    let terminal = if let Some((execution, _)) = controlled {
+        Some(execution.control().terminal_settlement().await)
+    } else {
+        None
+    };
+    let result = async {
+        // Terminal steps bypass the next loop boundary, including cancellation.
+        if let Some((execution, subagents)) = controlled {
+            if execution.control().is_pause_requested() || !emit.cancel_token().is_cancelled() {
+                settle_subagents(machine, &runtime, session_id, emit, execution, subagents).await?;
+            }
         }
+        machine.finalize(&runtime, session_id, emit).await
     }
-    let session = machine.finalize(&runtime, session_id, emit).await?;
+    .await;
+    if let Some(terminal) = terminal {
+        terminal.complete();
+    }
+    let session = result?;
     let turn_usage = runtime.usage.into_inner().unwrap();
     let last_assistant_text = session
         .conversation()

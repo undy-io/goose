@@ -375,6 +375,108 @@ pub struct StoredContextInstructionExtra {
     pub text: String,
 }
 
+/// Atomically edit persisted context while its live native owner acknowledges pause.
+#[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema, JsonRpcRequest)]
+#[request(method = "_goose/unstable/session/context/edit", response = StoredContextEditResponse)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StoredContextEditRequest {
+    pub session_id: String,
+    pub operations: Vec<StoredContextEditOperation>,
+    /// Omit to preserve instructions. When present, replace both persisted fields.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_edit_instructions"
+    )]
+    #[schemars(with = "StoredContextEditInstructions")]
+    pub instructions: Option<StoredContextEditInstructions>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
+pub enum StoredContextEditOperation {
+    Insert {
+        /// Omit or use null to append; otherwise insert before this occurrence.
+        before: Option<String>,
+        message: StoredContextEditableMessage,
+    },
+    Replace {
+        reference: String,
+        message: StoredContextEditableMessage,
+    },
+    Remove {
+        reference: String,
+    },
+    Move {
+        reference: String,
+        /// Omit or use null to append.
+        before: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StoredContextEditableMessage {
+    pub role: StoredContextEditRole,
+    /// Native Goose content blocks, as returned by the explicit message read method.
+    pub content: Vec<serde_json::Value>,
+    pub user_visible: bool,
+    pub agent_visible: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum StoredContextEditRole {
+    User,
+    Assistant,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StoredContextEditInstructions {
+    /// Required; null clears the persisted override.
+    #[serde(deserialize_with = "required_edit_override")]
+    #[schemars(schema_with = "nullable_edit_override")]
+    pub system_prompt_override: Option<String>,
+    pub system_prompt_extras: Vec<StoredContextEditInstructionExtra>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StoredContextEditInstructionExtra {
+    pub key: String,
+    pub text: String,
+}
+
+fn present_edit_instructions<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<StoredContextEditInstructions>, D::Error> {
+    StoredContextEditInstructions::deserialize(deserializer).map(Some)
+}
+
+fn required_edit_override<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Option::deserialize(deserializer)
+}
+
+fn nullable_edit_override(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    generator.subschema_for::<Option<String>>()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, JsonRpcResponse)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredContextEditResponse {
+    pub session_id: String,
+    /// One occurrence reference per operation, in operation order.
+    pub results: Vec<StoredContextEditResult>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct StoredContextEditResult {
+    pub reference: String,
+}
+
 /// Ask whether a new or existing chat can enter direct Live voice.
 #[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema, JsonRpcRequest)]
 #[request(

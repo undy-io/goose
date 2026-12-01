@@ -86,6 +86,11 @@
       "responseType": "StoredContextMessagesListResponse_unstable"
     },
     {
+      "method": "_goose/unstable/session/context/edit",
+      "requestType": "StoredContextEditRequest_unstable",
+      "responseType": "StoredContextEditResponse_unstable"
+    },
+    {
       "method": "_goose/unstable/session/context/messages/read",
       "requestType": "StoredContextMessageReadRequest_unstable",
       "responseType": "StoredContextMessageReadResponse_unstable"

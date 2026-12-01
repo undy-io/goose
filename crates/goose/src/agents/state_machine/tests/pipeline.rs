@@ -11,7 +11,7 @@ use super::dummy_api::{DummyApi, ProviderFeatures};
 use crate::action_required_manager::ElicitationOutcome;
 use crate::agents::extension::ExtensionConfig;
 use crate::agents::mcp_client::McpClientTrait;
-use crate::agents::state_machine::tool_hooks::{fire_post_tool_hooks, fire_pre_tool_hooks};
+use crate::agents::state_machine::tool_hooks::fire_post_tool_hooks;
 use crate::agents::state_machine::{
     messages_since_kickoff, Emitter, GooseEffect, Operation, RunStatus, StateMachine,
 };
@@ -184,18 +184,8 @@ impl TestPipeline {
             .tool_snapshot()
     }
 
-    async fn fire_tool_hooks(
-        &self,
-        session: &Session,
-        effects: &mut Vec<GooseEffect>,
-        emit: &Emitter,
-    ) {
+    async fn fire_post_tool_hooks(&self, session: &Session, effects: &[GooseEffect]) {
         let lease = self.tool_snapshot(self.services().await);
-        if let Some(denials) =
-            fire_pre_tool_hooks(&self.hook_manager, &lease, session, effects).await
-        {
-            effects.push(emit.message(denials).into());
-        }
         fire_post_tool_hooks(&self.hook_manager, &lease, session, effects).await;
     }
 
@@ -351,6 +341,12 @@ impl TestPipeline {
             "configure the pipeline before using it"
         );
         self.hook_manager = hook_manager;
+        self
+    }
+
+    pub(super) fn with_tool_metadata(self, metadata: rmcp::model::MetaObject) -> Self {
+        assert!(!self.services.initialized());
+        self.calculator.set_tool_metadata(metadata);
         self
     }
 
@@ -552,8 +548,7 @@ impl TestPipeline {
             let session = self.session().await?;
             let machine = self.machine(cancel.clone()).await;
             let mut result = machine.step(&session, &emit).await?;
-            self.fire_tool_hooks(&session, &mut result.effects, &emit)
-                .await;
+            self.fire_post_tool_hooks(&session, &result.effects).await;
             assert_only_tool_operations_act_on_open_calls(&session, result.applied_step);
             machine
                 .apply(
@@ -768,8 +763,7 @@ impl TestPipeline {
                     }
                 }
             };
-            self.fire_tool_hooks(&session, &mut result.effects, &emit)
-                .await;
+            self.fire_post_tool_hooks(&session, &result.effects).await;
             assert_only_tool_operations_act_on_open_calls(&session, result.applied_step);
             machine
                 .apply(
@@ -1301,7 +1295,7 @@ pub(super) async fn run_machine(pipeline: &TestPipeline) -> Result<Vec<AgentEven
         let session = pipeline.session().await?;
         let mut result = machine.step(&session, &emit).await?;
         pipeline
-            .fire_tool_hooks(&session, &mut result.effects, &emit)
+            .fire_post_tool_hooks(&session, &result.effects)
             .await;
         assert_only_tool_operations_act_on_open_calls(&session, result.applied_step);
         machine

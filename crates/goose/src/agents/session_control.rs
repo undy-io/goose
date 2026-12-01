@@ -13,6 +13,7 @@ struct State {
     executing: bool,
     boundary: bool,
     admitted: usize,
+    editing: bool,
     incomplete: Option<String>,
 }
 
@@ -22,6 +23,7 @@ impl State {
             || self.held_input
             || self.executing
             || self.admitted != 0
+            || self.editing
             || self.incomplete.is_some()
     }
 }
@@ -50,7 +52,7 @@ impl SessionControl {
         active_run_id: Option<String>,
     ) -> SessionControlResponse {
         let state = self.state.lock().expect("session control poisoned");
-        let phase = if state.incomplete.is_some() {
+        let phase = if state.incomplete.is_some() || state.editing {
             SessionControlPhase::Pausing
         } else if !state.pause_requested {
             SessionControlPhase::Running
@@ -64,7 +66,10 @@ impl SessionControl {
             phase,
             active_run_id,
             held_input: state.held_input,
-            detail: state.incomplete.clone(),
+            detail: state
+                .incomplete
+                .clone()
+                .or_else(|| state.editing.then(|| "context edit in progress".to_owned())),
         }
     }
 
@@ -80,6 +85,9 @@ impl SessionControl {
     pub(crate) fn resume(&self) -> Result<()> {
         let mut state = self.state.lock().expect("session control poisoned");
         Self::healthy(&state)?;
+        if state.editing {
+            return Err(anyhow!("context edit is in progress"));
+        }
         state.pause_requested = false;
         drop(state);
         self.wake.notify_waiters();
@@ -155,6 +163,42 @@ impl SessionControl {
         Ok(AdmittedWork(Some(self.clone())))
     }
 
+    pub(crate) fn try_edit(
+        self: &Arc<Self>,
+        observer_live: impl FnOnce() -> bool,
+    ) -> Result<Option<EditGuard>> {
+        let mut state = self.state.lock().expect("session control poisoned");
+        if !observer_live() {
+            return Ok(None);
+        }
+        Self::healthy(&state)?;
+        if state.editing {
+            return Err(anyhow!("context edit is in progress"));
+        }
+        if !state.pause_requested || !state.boundary || state.admitted != 0 {
+            return Err(anyhow!("context edits require an acknowledged pause"));
+        }
+        state.editing = true;
+        Ok(Some(EditGuard(Some(self.clone()))))
+    }
+
+    pub(crate) async fn terminal_settlement(self: &Arc<Self>) -> AdmittedWork {
+        loop {
+            let notified = self.wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut state = self.state.lock().expect("session control poisoned");
+                state.boundary = false;
+                if !state.editing {
+                    state.admitted += 1;
+                    return AdmittedWork(Some(self.clone()));
+                }
+            }
+            notified.await;
+        }
+    }
+
     // Tracks settlement of a child already admitted by the current scheduling pass.
     pub(crate) fn track_settlement(self: &Arc<Self>) -> AdmittedWork {
         self.state
@@ -212,6 +256,7 @@ impl SessionControl {
                 .get_or_insert_with(|| "native session released before execution settled".into());
         }
         let retain = state.pause_requested
+            || state.editing
             || state.held_input
             || state.incomplete.is_some()
             || native_active();
@@ -221,6 +266,36 @@ impl SessionControl {
         drop(state);
         self.wake.notify_waiters();
         retain
+    }
+}
+
+pub(crate) struct EditGuard(Option<Arc<SessionControl>>);
+
+impl EditGuard {
+    fn settle(&mut self, failure: Option<&str>) {
+        if let Some(control) = self.0.take() {
+            let mut state = control.state.lock().expect("session control poisoned");
+            state.editing = false;
+            if let Some(detail) = failure {
+                state.incomplete.get_or_insert_with(|| detail.into());
+            }
+            drop(state);
+            control.wake.notify_waiters();
+        }
+    }
+
+    pub(crate) fn complete(mut self) {
+        self.settle(None);
+    }
+
+    pub(crate) fn fail(mut self, detail: &str) {
+        self.settle(Some(detail));
+    }
+}
+
+impl Drop for EditGuard {
+    fn drop(&mut self) {
+        self.settle(Some("context edit abandoned before settlement"));
     }
 }
 
@@ -464,6 +539,128 @@ mod tests {
         assert!(!control.snapshot("session", None).held_input);
         control.resume().unwrap();
         control.try_admit().unwrap().complete();
+    }
+
+    #[test]
+    fn context_edit_requires_settled_pause_and_is_not_native_admitted_work() {
+        let control = Arc::new(SessionControl::default());
+        assert!(control.try_edit(|| true).is_err());
+        let execution = control.begin_execution();
+        let work = execution.try_step().unwrap().unwrap();
+        control.request_pause(|| false).unwrap();
+        assert!(control.try_edit(|| true).is_err());
+        execution.boundary(&CancellationToken::new());
+        assert!(control.try_edit(|| true).is_err());
+        work.complete();
+        let edit = control.try_edit(|| true).unwrap().unwrap();
+        let status = control.snapshot("session", None);
+        assert_eq!(status.phase, SessionControlPhase::Pausing);
+        assert_eq!(status.detail.as_deref(), Some("context edit in progress"));
+        assert!(control.resume().is_err());
+        assert!(control.try_edit(|| true).is_err());
+        edit.complete();
+        assert_eq!(
+            control.snapshot("session", None).phase,
+            SessionControlPhase::Paused
+        );
+        assert!(control.snapshot("session", None).detail.is_none());
+        execution.complete();
+        control.resume().unwrap();
+    }
+
+    #[test]
+    fn edit_observation_is_checked_after_waiting_for_the_native_transition() {
+        let control = Arc::new(SessionControl::default());
+        let (sender, receiver) = tokio::sync::oneshot::channel::<()>();
+        let (entered, entry) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let control = &control;
+            let native = scope.spawn(move || {
+                control
+                    .request_pause(|| {
+                        entered.send(()).unwrap();
+                        released
+                            .recv_timeout(std::time::Duration::from_secs(10))
+                            .unwrap();
+                        false
+                    })
+                    .unwrap();
+            });
+            entry
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            let edit = scope.spawn(move || control.try_edit(|| !sender.is_closed()));
+            drop(receiver);
+            release.send(()).unwrap();
+            native.join().unwrap();
+            assert!(edit.join().unwrap().unwrap().is_none());
+        });
+        let status = control.snapshot("session", None);
+        assert_eq!(status.phase, SessionControlPhase::Paused);
+        assert!(status.detail.is_none());
+        control.resume().unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancellation_and_edit_have_one_native_settlement_order() {
+        let control = Arc::new(SessionControl::default());
+        let execution = control.begin_execution();
+        control.request_pause(|| false).unwrap();
+        execution.boundary(&CancellationToken::new());
+        let edit = control.try_edit(|| true).unwrap().unwrap();
+        let cancel = CancellationToken::new();
+        control.begin_settlement(|| cancel.cancel());
+        {
+            let abandoned = control.terminal_settlement();
+            tokio::pin!(abandoned);
+            assert!(futures::poll!(abandoned.as_mut()).is_pending());
+        }
+        let settlement = control.terminal_settlement();
+        tokio::pin!(settlement);
+        assert!(futures::poll!(settlement.as_mut()).is_pending());
+        edit.complete();
+        let settlement = settlement.await;
+        assert!(control.try_edit(|| true).is_err());
+        settlement.complete();
+        execution.complete();
+        assert!(control.snapshot("session", None).detail.is_none());
+        control.try_edit(|| true).unwrap().unwrap().complete();
+        control.resume().unwrap();
+
+        let control = Arc::new(SessionControl::default());
+        let execution = control.begin_execution();
+        control.mark_incomplete("native settlement failed");
+        control.terminal_settlement().await.complete();
+        execution.complete();
+        assert_eq!(
+            control.snapshot("session", None).detail.as_deref(),
+            Some("native settlement failed")
+        );
+        assert!(control.resume().is_err());
+    }
+
+    #[test]
+    fn abandoned_edits_fail_closed_and_settled_edits_preserve_native_failure() {
+        let control = Arc::new(SessionControl::default());
+        control.request_pause(|| false).unwrap();
+        drop(control.try_edit(|| true).unwrap().unwrap());
+        assert_eq!(
+            control.snapshot("session", None).detail.as_deref(),
+            Some("context edit abandoned before settlement")
+        );
+        assert!(control.resume().is_err());
+
+        let control = Arc::new(SessionControl::default());
+        control.request_pause(|| false).unwrap();
+        let edit = control.try_edit(|| true).unwrap().unwrap();
+        control.mark_incomplete("native settlement failed");
+        edit.complete();
+        assert_eq!(
+            control.snapshot("session", None).detail.as_deref(),
+            Some("native settlement failed")
+        );
+        assert!(control.resume().is_err());
     }
 
     #[test]

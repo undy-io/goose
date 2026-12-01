@@ -50,7 +50,7 @@ pub(super) use goose_agent::subagent::SubagentOperation;
 pub(super) use goose_agent::tool_approval::ToolApprovalOperation;
 pub(super) use goose_agent::unhandled_tool_calls::UnhandledToolCallsOperation;
 pub(crate) use tool_confirmation::{
-    has_unapplied_tool_confirmation_response, pending_tool_confirmations,
+    active_turn_messages, has_unapplied_tool_confirmation_response, pending_tool_confirmations,
     persist_tool_confirmation_decision,
 };
 

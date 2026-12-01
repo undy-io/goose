@@ -55,6 +55,7 @@ struct RequestValueParams {}
 pub(super) struct CalculatorExtension {
     info: InitializeResult,
     action_required: Arc<ActionRequiredManager>,
+    tool_metadata: Mutex<Option<rmcp::model::MetaObject>>,
     total: Mutex<i64>,
     contexts: Mutex<Vec<ToolCallContext>>,
     barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
@@ -76,6 +77,7 @@ impl CalculatorExtension {
                 "test".to_string(),
             )),
             action_required,
+            tool_metadata: Mutex::new(None),
             total: Mutex::new(0),
             contexts: Mutex::new(Vec::new()),
             barrier: Mutex::new(None),
@@ -86,6 +88,10 @@ impl CalculatorExtension {
 
     pub(super) fn total(&self) -> i64 {
         *self.total.lock().unwrap()
+    }
+
+    pub(super) fn set_tool_metadata(&self, metadata: rmcp::model::MetaObject) {
+        *self.tool_metadata.lock().unwrap() = Some(metadata);
     }
 
     pub(super) fn synchronize(&self, calls: usize) {
@@ -124,7 +130,7 @@ impl McpClientTrait for CalculatorExtension {
             .as_object()
             .unwrap()
             .clone();
-        Ok(ListToolsResult::with_all_items(vec![
+        let mut tools = vec![
             Tool::new(
                 "add",
                 "Add a value to the running total",
@@ -171,7 +177,9 @@ impl McpClientTrait for CalculatorExtension {
                 "Ask the user for a value",
                 Arc::new(request_value_schema),
             ),
-        ]))
+        ];
+        tools[0].meta = self.tool_metadata.lock().unwrap().clone();
+        Ok(ListToolsResult::with_all_items(tools))
     }
 
     async fn call_tool(

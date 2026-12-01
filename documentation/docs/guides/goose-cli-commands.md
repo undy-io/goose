@@ -736,8 +736,8 @@ unanswered requests pending. Closing an HTTP request or SSE subscription alone
 does not terminate the logical ACP connection; explicit
 termination can abandon admitted work. Pause is process-local and never resumes
 automatically on disconnection. It excludes background naming and display labels;
-live voice and requested pause mutually refuse. Editing and compaction control
-remain separate work.
+live voice and requested pause mutually refuse. Explicit compaction control
+remains separate work.
 
 Stored context inspection uses three additional private requests:
 
@@ -807,6 +807,71 @@ the response envelope while preserving the native message as an opaque value.
 Instruction reads return persisted values, preserving empty text and extras
 insertion order; they do not assemble an effective system prompt. Closing a
 client request does not guarantee cancellation of its server handler.
+
+Atomic editing uses `_goose/unstable/session/context/edit` on either transport.
+It requires an already-owned, healthy session with acknowledged pause; it does
+not load or attach a session. The request has `sessionId`, required `operations`
+and optional complete `instructions`. Supply at least one operation or an
+instruction replacement. New request, operation, message and instruction
+envelopes reject unknown fields.
+
+| `op` | Required fields | Optional anchor |
+| --- | --- | --- |
+| `insert` | `message` | `before` |
+| `replace` | `reference`, `message` | — |
+| `remove` | `reference` | — |
+| `move` | `reference` | `before` |
+
+A message requires exactly `role` (`user` or `assistant`), native `content`,
+`userVisible` and `agentVisible`. Callers cannot supply top-level message IDs,
+timestamps or runtime metadata. Instructions require `systemPromptOverride`
+(string or null) and ordered `systemPromptExtras` entries (`key`, `text`);
+keys must be unique. Omission keeps instructions; `instructions: null` is
+invalid. An empty override differs from null.
+
+Operations run sequentially in one transaction. Omitted/null `before` appends;
+anchors belong to the same session. Removed references cease to be usable in
+the batch. Self-moves succeed unchanged, and repeated inserts before an anchor
+retain request order. There are no aliases for inserted rows. The result is
+`{sessionId, results: [{reference}, ...]}` in operation order, including removed
+references. Inspect afterward for final order and bodies. Retained references,
+native IDs, timestamps, runtime metadata and compaction lineage survive edits;
+inserts receive fresh native identities and append-clamped server timestamps.
+
+Changed/new tool requests lose `goose.executable`; unchanged requests retain the
+native decision regardless of the supplied value. Changed/new or newly exposed
+unchecked calls require explicit retirement of relevant stale confirmation
+requests **and responses** in the same batch. Retiring approval records clears
+corresponding retained decisions and live cache entries. Pure request moves
+preserve decisions; approval artifacts leaving native scope retire them.
+An unanswered call without authorization cannot acquire retained approval records
+from the opposite side of the previous native execution boundary. Refusal names
+those stale occurrences; a legitimate current prompt can remain. Cleanup checks
+use the normalized decision after any approval retirement in the same batch.
+When combining older turns with reused call IDs, the management client must
+remove obsolete confirmation requests and answers. The edit helper does not
+reconstruct approval ownership across earlier history merges. Retained
+`AlwaysAllow`/`AlwaysDeny` answers keep their native meaning, including saved
+command decisions; tool availability does not prevent those decision updates.
+Tool results remain intact unless explicitly edited. The client owns replay
+decisions and removal of results, but removal does not guarantee replay or
+restore expired advertised-tool evidence. Native availability can answer "not
+available" without hooks or execution, including for a changed reopened call.
+Resume uses native hooks and approval for eligible unchecked calls; edits themselves
+run neither tools, hooks nor inference. Structurally valid history can still be
+non-runnable.
+
+During an admitted edit, status is `pausing` with an edit detail; resume refuses
+without clearing pause. Observer loss before admission skips the edit; afterward
+the process-owned task finishes storage and cache settlement. Inspect a lost
+result before retrying, after establishing that the operation has settled.
+Independent reads are not a completion fence. Confirmed rollback preserves healthy pause. Unknown
+settlement or abandoned admitted ownership latches incomplete settlement until
+process replacement. Cancellation finalization and close wait for the edit;
+success leaves pause requested. One trusted management client sequences explicit
+load/reconfiguration after edit completion, including after a lost response. Editing
+does not recalculate summaries, roll back external effects or provide immutable
+reads.
 
 :::info
 This command is automatically invoked by ACP-compatible clients and is not typically run directly by users. The client manages the lifecycle of the `goose acp` process. See [Set up goose in Zed](/docs/guides/zed) for an editor setup example, or [Build an app with goose](/docs/gdk/acp) to create your own client.

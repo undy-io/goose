@@ -492,6 +492,65 @@ export const zStoredContextMessagesListResponse_unstable = z.object({
     nextCursor: z.string().nullish()
 });
 
+export const zStoredContextEditRole = z.enum(['user', 'assistant']);
+
+export const zStoredContextEditableMessage = z.object({
+    role: zStoredContextEditRole,
+    content: z.array(z.unknown()),
+    userVisible: z.boolean(),
+    agentVisible: z.boolean()
+});
+
+export const zStoredContextEditOperation = z.union([
+    z.object({
+        op: z.literal('insert'),
+        before: z.string().nullish(),
+        message: zStoredContextEditableMessage
+    }),
+    z.object({
+        op: z.literal('replace'),
+        reference: z.string(),
+        message: zStoredContextEditableMessage
+    }),
+    z.object({
+        op: z.literal('remove'),
+        reference: z.string()
+    }),
+    z.object({
+        op: z.literal('move'),
+        reference: z.string(),
+        before: z.string().nullish()
+    })
+]);
+
+export const zStoredContextEditInstructionExtra = z.object({
+    key: z.string(),
+    text: z.string()
+});
+
+export const zStoredContextEditInstructions = z.object({
+    systemPromptOverride: z.string().nullable(),
+    systemPromptExtras: z.array(zStoredContextEditInstructionExtra)
+});
+
+/**
+ * Atomically edit persisted context while its live native owner acknowledges pause.
+ */
+export const zStoredContextEditRequest_unstable = z.object({
+    sessionId: z.string(),
+    operations: z.array(zStoredContextEditOperation),
+    instructions: zStoredContextEditInstructions.optional()
+});
+
+export const zStoredContextEditResult = z.object({
+    reference: z.string()
+});
+
+export const zStoredContextEditResponse_unstable = z.object({
+    sessionId: z.string(),
+    results: z.array(zStoredContextEditResult)
+});
+
 /**
  * Read one stored occurrence using its session-scoped reference.
  */
@@ -2480,6 +2539,7 @@ export const zExtRequest = z.object({
             zSessionControlPauseRequest_unstable,
             zSessionControlResumeRequest_unstable,
             zStoredContextMessagesListRequest_unstable,
+            zStoredContextEditRequest_unstable,
             zStoredContextMessageReadRequest_unstable,
             zStoredContextInstructionsReadRequest_unstable,
             zLiveVoiceAvailabilityRequest_unstable,
@@ -2602,6 +2662,7 @@ export const zExtResponse = z.union([
                 zSteerSessionResponse_unstable,
                 zSessionControlResponse_unstable,
                 zStoredContextMessagesListResponse_unstable,
+                zStoredContextEditResponse_unstable,
                 zStoredContextMessageReadResponse_unstable,
                 zStoredContextInstructionsReadResponse_unstable,
                 zLiveVoiceAvailabilityResponse_unstable,

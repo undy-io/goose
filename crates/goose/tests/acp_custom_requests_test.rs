@@ -1473,6 +1473,214 @@ async fn seed_policy_session(
 }
 
 #[test]
+fn stored_context_edit_wire_shape_matches_its_schema() {
+    use goose_sdk_types::custom_requests::{StoredContextEditRequest, StoredContextEditResponse};
+    use serde_json::json;
+    let message =
+        json!({"role":"assistant", "content":[], "userVisible":true, "agentVisible":true});
+    let request = json!({"sessionId":"session", "operations":[
+        {"op":"insert", "message":message},
+        {"op":"replace", "reference":"1", "message":message},
+        {"op":"move", "reference":"1", "before":null},
+        {"op":"remove", "reference":"2"}
+    ]});
+    let decoded: StoredContextEditRequest = serde_json::from_value(request.clone()).unwrap();
+    assert!(serde_json::to_value(decoded)
+        .unwrap()
+        .get("instructions")
+        .is_none());
+    for instructions in [
+        json!(null),
+        json!({"systemPromptExtras":[]}),
+        json!({
+            "systemPromptOverride":null, "systemPromptExtras":[{"key":"k", "text":"v", "unknown":true}]
+        }),
+    ] {
+        let mut invalid = request.clone();
+        invalid["instructions"] = instructions;
+        assert!(serde_json::from_value::<StoredContextEditRequest>(invalid).is_err());
+    }
+    let mut replacement = request.clone();
+    replacement["instructions"] = json!({"systemPromptOverride":null, "systemPromptExtras":[]});
+    assert!(serde_json::from_value::<StoredContextEditRequest>(replacement).is_ok());
+    for path in ["unknown", "instructions"] {
+        let mut invalid = request.clone();
+        invalid[path] = json!("unexpected");
+        assert!(serde_json::from_value::<StoredContextEditRequest>(invalid).is_err());
+    }
+    for field in ["role", "content", "userVisible", "agentVisible"] {
+        let mut invalid = request.clone();
+        invalid["operations"][0]["message"]
+            .as_object_mut()
+            .unwrap()
+            .remove(field);
+        assert!(serde_json::from_value::<StoredContextEditRequest>(invalid).is_err());
+    }
+    let schema = serde_json::to_value(schemars::schema_for!(StoredContextEditRequest)).unwrap();
+    assert_eq!(schema["additionalProperties"], false);
+    assert!(!schema["required"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("instructions")));
+    assert_eq!(
+        schema["properties"]["instructions"]["$ref"],
+        "#/$defs/StoredContextEditInstructions"
+    );
+    let instructions = &schema["$defs"]["StoredContextEditInstructions"];
+    assert_eq!(instructions["additionalProperties"], false);
+    assert!(instructions["required"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("systemPromptOverride")));
+    let override_types = instructions["properties"]["systemPromptOverride"]["type"]
+        .as_array()
+        .unwrap();
+    assert!(override_types.contains(&json!("string")) && override_types.contains(&json!("null")));
+    let response: StoredContextEditResponse = serde_json::from_value(json!({
+        "sessionId":"session", "results":[{"reference":"17"}]
+    }))
+    .unwrap();
+    assert_eq!(response.results[0].reference, "17");
+}
+
+#[test]
+#[serial]
+fn test_stored_context_edits_round_trip_and_rollback_through_stdio() {
+    write_acp_global_config(DEFAULT_ACP_TEST_CONFIG);
+    run_test(async {
+        use agent_client_protocol::ErrorCode;
+        use goose::conversation::message::Message;
+        use goose::session::SessionManager;
+        use serde_json::json;
+        let root = tempfile::tempdir().unwrap();
+        let manager = SessionManager::new(root.path().to_owned());
+        let mut conn = explicit_connection(root.path()).await;
+        let SessionData { session, .. } = conn.new_session().await.unwrap();
+        let id = session.session_id().0.to_string();
+        for message in [
+            Message::user().with_text("original"),
+            Message::assistant().with_text("remove"),
+        ] {
+            manager.add_message(&id, &message).await.unwrap();
+        }
+        let rows = manager
+            .list_stored_messages(&id, None, 100)
+            .await
+            .unwrap()
+            .messages;
+        let original = &rows[0];
+        let message = json!({"role":"user", "content":[{"type":"text", "text":"edited"}],
+            "userVisible":false, "agentVisible":true});
+        let method = "_goose/unstable/session/context/edit";
+        let request = json!({"sessionId":id, "operations":[
+            {"op":"insert", "before":rows[1].reference, "message":message},
+            {"op":"replace", "reference":original.reference, "message":message},
+            {"op":"move", "reference":original.reference, "before":null},
+            {"op":"remove", "reference":rows[1].reference}
+        ], "instructions":{"systemPromptOverride":null,
+            "systemPromptExtras":[{"key":"z", "text":"last"}, {"key":"a", "text":"first"}]}});
+        assert_eq!(
+            send_custom(conn.cx(), method, request.clone())
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidRequest
+        );
+        send_custom(
+            conn.cx(),
+            "_goose/unstable/session/control/pause",
+            json!({"sessionId":id}),
+        )
+        .await
+        .unwrap();
+        let receipt = send_custom(conn.cx(), method, request.clone())
+            .await
+            .unwrap();
+        assert_eq!(receipt["results"].as_array().unwrap()[1..], json!([
+            {"reference":original.reference}, {"reference":original.reference}, {"reference":rows[1].reference}
+        ]).as_array().unwrap()[..]);
+        let current = manager
+            .read_stored_message(&id, &original.reference)
+            .await
+            .unwrap();
+        assert_eq!(current.message.id, original.message.id);
+        assert_eq!(current.message.created, original.message.created);
+        assert_eq!(current.message.as_concat_text(), "edited");
+        assert!(!current.message.metadata.user_visible);
+        let body = send_custom(
+            conn.cx(),
+            "_goose/unstable/session/context/messages/read",
+            json!({"sessionId":id, "reference":receipt["results"][0]["reference"]}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(body["message"]["content"][0]["text"], "edited");
+        let failed = send_custom(
+            conn.cx(),
+            method,
+            json!({"sessionId":id, "operations":[
+                {"op":"replace", "reference":original.reference, "message":{
+                    "role":"user", "content":[], "userVisible":true, "agentVisible":true}},
+                {"op":"remove", "reference":"999999"}
+            ]}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(failed.code, ErrorCode::ResourceNotFound);
+        assert_eq!(failed.data, Some(json!({"uri":"999999"})));
+        assert_eq!(
+            manager
+                .read_stored_message(&id, &original.reference)
+                .await
+                .unwrap()
+                .message
+                .as_concat_text(),
+            "edited"
+        );
+        let canary = "private-edit-body-canary";
+        for invalid_role in [true, false] {
+            let mut invalid = request.clone();
+            if invalid_role {
+                invalid["operations"][0]["message"]["role"] = json!(canary);
+            } else {
+                invalid[canary] = json!("unknown field");
+            }
+            let error = send_custom(conn.cx(), method, invalid).await.unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidParams);
+            assert_eq!(error.data, Some(json!("invalid context edit request")));
+            assert!(!serde_json::to_string(&error).unwrap().contains(canary));
+        }
+        let instructions = send_custom(
+            conn.cx(),
+            "_goose/unstable/session/context/instructions/read",
+            json!({"sessionId":id}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(instructions["systemPromptOverride"], json!(null));
+        assert_eq!(
+            instructions["systemPromptExtras"],
+            request["instructions"]["systemPromptExtras"]
+        );
+        let status = send_custom(
+            conn.cx(),
+            "_goose/unstable/session/control/status",
+            json!({"sessionId":id}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status["phase"], "paused");
+        send_custom(
+            conn.cx(),
+            "_goose/unstable/session/control/resume",
+            json!({"sessionId":id}),
+        )
+        .await
+        .unwrap();
+    });
+}
+
+#[test]
 #[serial]
 fn test_stored_context_inspects_unattached_sessions_without_activation() {
     use std::sync::atomic::{AtomicUsize, Ordering};

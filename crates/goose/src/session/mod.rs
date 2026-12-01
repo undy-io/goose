@@ -1,5 +1,6 @@
 mod chat_history_search;
 pub(crate) mod compaction;
+pub mod context_edit;
 mod diagnostics;
 mod durable_tool_metadata;
 mod export_html;

@@ -141,8 +141,12 @@ pub(crate) fn build_state_machine(
     let mut operations: Vec<Arc<dyn Operation<Session, GooseEffect> + '_>> = vec![
         Arc::new(FinalOutputOperation::new(provider.clone())),
         Arc::new(
-            ToolApprovalOperation::new(Arc::new(GooseToolApproval::new(tool_inspection_manager)))
-                .with_declined_message(DECLINED_RESPONSE),
+            ToolApprovalOperation::new(Arc::new(GooseToolApproval::new(
+                tool_inspection_manager,
+                hook_manager.clone(),
+                Arc::clone(&tool_snapshot),
+            )))
+            .with_declined_message(DECLINED_RESPONSE),
         ),
         Arc::clone(&skills),
         Arc::new(RecipeOperation::new(Arc::clone(&services))),

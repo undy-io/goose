@@ -2,9 +2,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use goose_agent::tool_call_state::request_executable;
-use rmcp::model::{CallToolResult, ContentBlock, ErrorData};
+use rmcp::model::{CallToolResult, ErrorData};
 
-use crate::agents::final_output_tool::FINAL_OUTPUT_TOOL_NAME;
 use crate::agents::state_machine::ops_toolcalling::{
     advertised_working_dir, request_was_advertised, tool_span,
 };
@@ -13,55 +12,6 @@ use crate::agents::tool_snapshot::ToolSnapshot;
 use crate::conversation::message::{Message, MessageContent, ToolRequest, ToolResponse};
 use crate::hooks::{HookChainOutcome, HookContext, HookDenial, HookEvent, HookManager};
 use crate::session::Session;
-
-pub(crate) async fn fire_pre_tool_hooks(
-    hook_manager: &HookManager,
-    tool_snapshot: &StdMutex<Option<Arc<ToolSnapshot>>>,
-    session: &Session,
-    effects: &[GooseEffect],
-) -> Option<Message> {
-    let working_dir = advertised_working_dir(tool_snapshot, session);
-    let checks = appended_messages(effects)
-        .flat_map(|message| {
-            message
-                .content
-                .iter()
-                .filter_map(MessageContent::as_tool_request)
-                .filter(move |request| {
-                    !request.was_executed_externally()
-                        && request_was_advertised(std::slice::from_ref(message), request)
-                })
-        })
-        .map(|request| {
-            let working_dir = &working_dir;
-            async move {
-                let tool_call = request.tool_call.as_ref().ok()?;
-                if tool_call.name == FINAL_OUTPUT_TOOL_NAME {
-                    return None;
-                }
-                let denial =
-                    check_pre_tool_hooks(hook_manager, &session.id, working_dir, request).await?;
-                tool_span(&tool_call.name, &request.id, &session.id)
-                    .record("error.type", denial.error_type);
-                Some((request, denial))
-            }
-        });
-    let mut denials = Message::user();
-    for (request, denial) in futures::future::join_all(checks)
-        .await
-        .into_iter()
-        .flatten()
-    {
-        denials.add_tool_response_with_metadata(
-            request.id.clone(),
-            Ok(CallToolResult::error(vec![ContentBlock::text(
-                denial.message,
-            )])),
-            request.metadata.as_ref(),
-        );
-    }
-    (!denials.content.is_empty()).then_some(denials)
-}
 
 pub(crate) async fn fire_post_tool_hooks(
     hook_manager: &HookManager,
@@ -110,7 +60,7 @@ fn appended_messages(effects: &[GooseEffect]) -> impl Iterator<Item = &Message> 
     })
 }
 
-async fn check_pre_tool_hooks(
+pub(super) async fn check_pre_tool_hooks(
     hook_manager: &HookManager,
     session_id: &str,
     working_dir: &Path,
@@ -148,6 +98,7 @@ async fn check_pre_tool_hooks(
     .await;
 
     if let Some(denial) = outcome.denial() {
+        tool_span(&tool_call.name, &request.id, session_id).record("error.type", denial.error_type);
         return Some(denial);
     }
     emit_extended_pre_hooks(

@@ -184,6 +184,8 @@ import type {
   SetToolPermissionsResponse_unstable,
   SteerSessionRequest_unstable,
   SteerSessionResponse_unstable,
+  StoredContextEditRequest_unstable,
+  StoredContextEditResponse_unstable,
   StoredContextInstructionsReadRequest_unstable,
   StoredContextInstructionsReadResponse_unstable,
   StoredContextMessageReadRequest_unstable,
@@ -276,6 +278,7 @@ import {
   zSessionControlResponse_unstable,
   zSetToolPermissionsResponse_unstable,
   zSteerSessionResponse_unstable,
+  zStoredContextEditResponse_unstable,
   zStoredContextInstructionsReadResponse_unstable,
   zStoredContextMessageReadResponse_unstable,
   zStoredContextMessagesListResponse_unstable,
@@ -451,6 +454,18 @@ export class GooseExtClient {
     return zStoredContextMessagesListResponse_unstable.parse(
       raw,
     ) as StoredContextMessagesListResponse_unstable;
+  }
+
+  async sessionContextEdit_unstable(
+    params: StoredContextEditRequest_unstable,
+  ): Promise<StoredContextEditResponse_unstable> {
+    const raw = await this.conn.request(
+      "_goose/unstable/session/context/edit",
+      params,
+    );
+    return zStoredContextEditResponse_unstable.parse(
+      raw,
+    ) as StoredContextEditResponse_unstable;
   }
 
   async sessionContextMessagesRead_unstable(

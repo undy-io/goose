@@ -84,7 +84,7 @@ impl ApprovalState {
     }
 }
 
-fn active_turn_messages(conversation: &Conversation) -> &[Message] {
+pub(crate) fn active_turn_messages(conversation: &Conversation) -> &[Message] {
     let messages = conversation.messages();
     messages
         .iter()

@@ -115,6 +115,10 @@ fn http_controls_the_live_stdio_run_without_taking_its_attachment() {
                         } else {
                             assert!(body.to_string().contains("steer through HTTP"));
                             assert!(!body.to_string().contains("must not be queued"));
+                            if request == 1 {
+                                assert!(body.to_string().contains("edited through HTTP"));
+                                assert!(body.to_string().contains("HTTP instructions"));
+                            }
                             if request == 2 { entered.notify_one(); }
                             release.notified().await;
                             include_str!("acp_test_data/openai_steer_second.txt")
@@ -363,6 +367,29 @@ fn http_controls_the_live_stdio_run_without_taking_its_attachment() {
                 tokio::task::yield_now().await;
             }
             assert_eq!(requests.load(Ordering::SeqCst), 1);
+            let edit = http_request(
+                request.try_clone().unwrap(), &mut stream, 25,
+                "_goose/unstable/session/context/edit", json!({
+                    "sessionId":session, "operations":[{"op":"replace",
+                        "reference":prompt["reference"], "message":{
+                            "role":"user", "content":[{"type":"text", "text":"edited through HTTP"}],
+                            "userVisible":true, "agentVisible":true
+                        }}],
+                    "instructions":{"systemPromptOverride":null,
+                        "systemPromptExtras":[{"key":"http", "text":"HTTP instructions"}]}
+                }),
+            ).await;
+            assert!(edit.get("error").is_none(), "{edit}");
+            assert_eq!(edit["result"]["results"], json!([{"reference":prompt["reference"]}]));
+            send(&mut input, 80, "_goose/unstable/session/context/messages/read",
+                json!({"sessionId":session, "reference":prompt["reference"]})).await;
+            let edited = response(&mut output, 80).await;
+            assert_eq!(edited["message"]["content"][0]["text"], "edited through HTTP");
+            let status = http_request(
+                request.try_clone().unwrap(), &mut stream, 26,
+                "_goose/unstable/session/control/status", params.clone(),
+            ).await;
+            assert_eq!(status["result"]["phase"], "paused");
             let resumed = http_request(
                 request, &mut stream, 7,
                 "_goose/unstable/session/control/resume", params,

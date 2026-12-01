@@ -10,6 +10,17 @@ impl AcpConnection {
         params: serde_json::Value,
     ) -> Result<serde_json::Value, agent_client_protocol::Error> {
         let result = async {
+            if <StoredContextEditRequest as agent_client_protocol::JsonRpcMessage>::matches_method(
+                method,
+            ) {
+                let req = serde_json::from_value(params).map_err(|_| {
+                    agent_client_protocol::Error::invalid_params()
+                        .data("invalid context edit request")
+                })?;
+                let result = self.on_edit_stored_context(req).await?;
+                return serde_json::to_value(result)
+                    .map_err(|_| agent_client_protocol::Error::internal_error());
+            }
             if <SaveRecipeRequest as agent_client_protocol::JsonRpcMessage>::matches_method(method)
             {
                 let req = recipe::deserialize_save_recipe_request(params)?;
@@ -164,6 +175,14 @@ impl AcpConnection {
         req: StoredContextMessagesListRequest,
     ) -> Result<StoredContextMessagesListResponse, agent_client_protocol::Error> {
         self.on_list_stored_context_messages(req).await
+    }
+
+    #[custom_method(StoredContextEditRequest)]
+    async fn dispatch_edit_stored_context(
+        &self,
+        req: StoredContextEditRequest,
+    ) -> Result<StoredContextEditResponse, agent_client_protocol::Error> {
+        self.on_edit_stored_context(req).await
     }
 
     #[custom_method(StoredContextMessageReadRequest)]

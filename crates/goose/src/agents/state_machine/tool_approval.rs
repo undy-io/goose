@@ -1,15 +1,22 @@
 use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use async_trait::async_trait;
 use goose_agent::tool_approval::{ApprovalDecision, ToolApproval};
 
+use crate::agents::final_output_tool::FINAL_OUTPUT_TOOL_NAME;
 use crate::agents::state_machine::messages_since_kickoff;
-use crate::agents::state_machine::ops_toolcalling::request_was_advertised;
+use crate::agents::state_machine::ops_toolcalling::{
+    advertised_working_dir, request_was_advertised,
+};
+use crate::agents::state_machine::tool_hooks::check_pre_tool_hooks;
 use crate::agents::tool_execution::DECLINED_RESPONSE;
+use crate::agents::tool_snapshot::ToolSnapshot;
 use crate::config::permission::PermissionLevel;
 use crate::conversation::message::ToolRequest;
 use crate::conversation::Conversation;
+use crate::hooks::HookManager;
 use crate::permission::Permission;
 use crate::session::Session;
 use crate::tool_inspection::{
@@ -18,12 +25,20 @@ use crate::tool_inspection::{
 
 pub struct GooseToolApproval<'a> {
     tool_inspection_manager: &'a ToolInspectionManager,
+    hook_manager: HookManager,
+    tool_snapshot: Arc<Mutex<Option<Arc<ToolSnapshot>>>>,
 }
 
 impl<'a> GooseToolApproval<'a> {
-    pub fn new(tool_inspection_manager: &'a ToolInspectionManager) -> Self {
+    pub fn new(
+        tool_inspection_manager: &'a ToolInspectionManager,
+        hook_manager: HookManager,
+        tool_snapshot: Arc<Mutex<Option<Arc<ToolSnapshot>>>>,
+    ) -> Self {
         Self {
             tool_inspection_manager,
+            hook_manager,
+            tool_snapshot,
         }
     }
 }
@@ -37,13 +52,41 @@ impl ToolApproval<Session> for GooseToolApproval<'_> {
         requests: &[&ToolRequest],
     ) -> Result<Vec<ApprovalDecision>> {
         let messages = messages_since_kickoff(conversation)?;
+        let working_dir = advertised_working_dir(&self.tool_snapshot, session);
+        let mut decisions = futures::future::join_all(requests.iter().map(|&request| {
+            let working_dir = &working_dir;
+            async move {
+                if request.was_executed_externally()
+                    || !request_was_advertised(messages, request)
+                    || !request
+                        .tool_call
+                        .as_ref()
+                        .is_ok_and(|call| call.name != FINAL_OUTPUT_TOOL_NAME)
+                {
+                    return ApprovalDecision::Allow;
+                }
+                match check_pre_tool_hooks(&self.hook_manager, &session.id, working_dir, request)
+                    .await
+                {
+                    Some(denial) => ApprovalDecision::Deny {
+                        reason: denial.message,
+                    },
+                    None => ApprovalDecision::Allow,
+                }
+            }
+        }))
+        .await;
         let to_inspect: Vec<ToolRequest> = requests
             .iter()
-            .filter(|request| request_was_advertised(messages, request))
-            .map(|request| (*request).clone())
+            .zip(&decisions)
+            .filter(|(request, decision)| {
+                request_was_advertised(messages, request)
+                    && !matches!(decision, ApprovalDecision::Deny { .. })
+            })
+            .map(|(request, _)| (*request).clone())
             .collect();
         if to_inspect.is_empty() {
-            return Ok(requests.iter().map(|_| ApprovalDecision::Allow).collect());
+            return Ok(decisions);
         }
 
         let inspection_results = self
@@ -59,7 +102,7 @@ impl ToolApproval<Session> for GooseToolApproval<'_> {
             .tool_inspection_manager
             .process_inspection_results_with_permission_inspector(&to_inspect, &inspection_results)
         else {
-            return Ok(requests.iter().map(|_| ApprovalDecision::Allow).collect());
+            return Ok(decisions);
         };
         let denied: HashSet<&str> = check
             .denied
@@ -72,17 +115,17 @@ impl ToolApproval<Session> for GooseToolApproval<'_> {
             .map(|request| request.id.as_str())
             .collect();
 
-        Ok(requests
-            .iter()
-            .map(|request| {
-                if denied.contains(request.id.as_str()) {
-                    return ApprovalDecision::Deny {
-                        reason: DECLINED_RESPONSE.to_string(),
-                    };
+        for (request, decision) in requests.iter().zip(&mut decisions) {
+            if matches!(decision, ApprovalDecision::Deny { .. }) {
+                continue;
+            }
+            *decision = if denied.contains(request.id.as_str()) {
+                ApprovalDecision::Deny {
+                    reason: DECLINED_RESPONSE.to_string(),
                 }
-                if !needs_approval.contains(request.id.as_str()) {
-                    return ApprovalDecision::Allow;
-                }
+            } else if !needs_approval.contains(request.id.as_str()) {
+                ApprovalDecision::Allow
+            } else {
                 let prompt = inspection_results
                     .iter()
                     .find(|result| result.tool_request_id == request.id)
@@ -102,8 +145,9 @@ impl ToolApproval<Session> for GooseToolApproval<'_> {
                     );
                 }
                 ApprovalDecision::Ask { prompt }
-            })
-            .collect())
+            };
+        }
+        Ok(decisions)
     }
 
     async fn on_confirmation(

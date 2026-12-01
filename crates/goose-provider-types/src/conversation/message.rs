@@ -1,7 +1,7 @@
 use crate::conversation::token_usage::{CostSource, ProviderUsage};
 use crate::conversation::tool_result_serde;
 use crate::mcp_utils::extract_text_from_resource;
-use crate::utils::sanitize_unicode_tags;
+use crate::utils::{sanitize_unicode_tags, strip_unicode_tags};
 use base64::Engine;
 use chrono::Utc;
 use rmcp::model::{
@@ -19,7 +19,7 @@ pub enum ToolCallResult<T> {
 }
 
 /// Custom deserializer for MessageContent that sanitizes Unicode Tags in text content
-fn deserialize_sanitized_content<'de, D>(
+pub fn deserialize_sanitized_content<'de, D>(
     deserializer: D,
 ) -> Result<Vec<MessageContentBlock>, D::Error>
 where
@@ -60,9 +60,7 @@ where
                 let sanitized = sanitize_unicode_tags(original);
                 if *original != sanitized {
                     tracing::info!(
-                        original = %original,
-                        sanitized = %sanitized,
-                        removed_count = original.len() - sanitized.len(),
+                        removed_count = original.len() - strip_unicode_tags(original).len(),
                         "Unicode Tags sanitized during Message deserialization"
                     );
                     text_content.text = sanitized;

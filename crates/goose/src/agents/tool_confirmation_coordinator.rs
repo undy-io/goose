@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use anyhow::{anyhow, Result};
@@ -125,6 +125,14 @@ impl SessionToolConfirmationState {
             .lock()
             .expect("tool confirmation state unavailable")
             .clear();
+    }
+
+    pub(super) fn retire_confirmations(&self, request_ids: &[String]) {
+        let request_ids: HashSet<_> = request_ids.iter().collect();
+        self.confirmations
+            .lock()
+            .expect("tool confirmation state unavailable")
+            .retain(|id, _| !request_ids.contains(id));
     }
 
     pub(super) fn tool_snapshot(&self) -> Arc<StdMutex<Option<Arc<ToolSnapshot>>>> {
@@ -294,6 +302,24 @@ mod tests {
             .is_err());
         assert_eq!(
             session.answer("request"),
+            Some(ConfirmationAnswer::StateMachine(Permission::AllowOnce))
+        );
+    }
+
+    #[test]
+    fn retirement_preserves_unrelated_confirmation_answers() {
+        let coordinator = ToolConfirmationCoordinator::new();
+        let session = coordinator.session("session");
+        for id in ["retired", "retained"] {
+            session.register_request(id.into());
+            session
+                .record_answer(id, ConfirmationAnswer::StateMachine(Permission::AllowOnce))
+                .unwrap();
+        }
+        session.retire_confirmations(&["retired".into()]);
+        assert!(!session.contains_request("retired"));
+        assert_eq!(
+            session.answer("retained"),
             Some(ConfirmationAnswer::StateMachine(Permission::AllowOnce))
         );
     }

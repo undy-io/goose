@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use goose_agent::inference::InferenceEffect;
 pub use goose_agent::inference::InferenceRunner;
+use goose_agent::tool_call_state::EXECUTABLE_KEY;
 use goose_providers::base::{MessageStream, ModelInfo, Provider};
 use goose_providers::conversation::message::Message;
 use goose_providers::conversation::token_usage::ProviderUsage;
@@ -127,6 +128,18 @@ fn prepare_tool_requests(message: &mut Message, advertised_tools: &[rmcp::model:
             }
             None => request.tool_meta = Some(serde_json::Value::Object(meta)),
             Some(_) => {}
+        }
+    }
+    for content in &mut message.content {
+        if let goose_providers::conversation::message::MessageContent::ToolRequest(request) =
+            content
+        {
+            if request.was_executed_externally() {
+                continue;
+            }
+            if let Some(serde_json::Value::Object(meta)) = &mut request.tool_meta {
+                meta.remove(EXECUTABLE_KEY);
+            }
         }
     }
 }
@@ -315,7 +328,10 @@ mod canonicalization_tests {
                 })),
             ),
             None,
-            Some(serde_json::json!({ TOOL_META_EXTERNAL_DISPATCH_KEY: true })),
+            Some(serde_json::json!({
+                TOOL_META_EXTERNAL_DISPATCH_KEY: true,
+                EXECUTABLE_KEY: true,
+            })),
         );
 
         prepare_tool_requests(&mut message, &advertised);
@@ -332,9 +348,70 @@ mod canonicalization_tests {
         assert_eq!(arguments["enabled"], true);
         assert!(request.was_executed_externally());
         assert_eq!(
+            goose_agent::tool_call_state::request_executable(request),
+            Some(true)
+        );
+        assert_eq!(
             request.tool_meta.as_ref().unwrap()["ui"]["visibility"][0],
             "model"
         );
+    }
+
+    #[test]
+    fn new_requests_discard_incoming_and_advertised_execution_decisions() {
+        let advertised =
+            vec![
+                rmcp::model::Tool::new("run", "run a tool", object!({ "type": "object" }))
+                    .with_meta(rmcp::model::MetaObject(object!({
+                        "goose.executable": true,
+                        "source": "advertised"
+                    }))),
+            ];
+        for incoming in [None, Some(true), Some(false)] {
+            let mut message = Message::assistant().with_tool_request_with_metadata(
+                "request",
+                Ok(CallToolRequestParams::new("run")),
+                None,
+                incoming.map(|executable| serde_json::json!({ EXECUTABLE_KEY: executable })),
+            );
+
+            prepare_tool_requests(&mut message, &advertised);
+
+            let request = tool_request(&message);
+            assert_eq!(
+                goose_agent::tool_call_state::request_executable(request),
+                None
+            );
+            assert_eq!(request.tool_meta.as_ref().unwrap()["source"], "advertised");
+        }
+    }
+
+    #[test]
+    fn unadvertised_and_unreadable_calls_discard_execution_decisions() {
+        let mut message = Message::assistant()
+            .with_tool_request_with_metadata(
+                "unknown",
+                Ok(CallToolRequestParams::new("missing")),
+                None,
+                Some(serde_json::json!({ EXECUTABLE_KEY: true })),
+            )
+            .with_tool_request_with_metadata(
+                "unreadable",
+                Err(rmcp::model::ErrorData::invalid_params("invalid json", None)),
+                None,
+                Some(serde_json::json!({ EXECUTABLE_KEY: false })),
+            );
+
+        prepare_tool_requests(&mut message, &[]);
+
+        for content in &message.content {
+            assert_eq!(
+                goose_agent::tool_call_state::request_executable(
+                    content.as_tool_request().unwrap()
+                ),
+                None
+            );
+        }
     }
 
     #[test]

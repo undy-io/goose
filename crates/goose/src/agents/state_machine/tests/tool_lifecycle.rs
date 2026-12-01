@@ -30,6 +30,35 @@ async fn pipeline_with_gated_divide() -> Result<(TestPipeline, Arc<DummyApi>)> {
 }
 
 #[tokio::test]
+async fn an_older_active_call_is_approved_and_executes_once() -> Result<()> {
+    let (pipeline, api) = test_pipeline().await?;
+    pipeline
+        .seed([
+            Message::user().with_text("run the retained call"),
+            Message::assistant().with_tool_request(
+                "retained",
+                Ok(CallToolRequestParams::new(ADD)
+                    .with_arguments(value(1).as_object().unwrap().clone())),
+            ),
+        ])
+        .await?;
+    for _ in 0..101 {
+        pipeline
+            .seed([Message::assistant().with_text("retained observation")])
+            .await?;
+    }
+    api.on("result: 1").reply("finished");
+
+    let result =
+        tokio::time::timeout(std::time::Duration::from_secs(10), pipeline.resume()).await??;
+
+    result.assert_message(-1, Agent, "finished");
+    assert_eq!(pipeline.calculator_total(), 1);
+    assert_eq!(api.call_count(), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn no_inference_while_a_tool_confirmation_is_open() -> Result<()> {
     let (pipeline, api) = pipeline_with_gated_divide().await?;
 

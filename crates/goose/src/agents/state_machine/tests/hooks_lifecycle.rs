@@ -446,6 +446,104 @@ const HOOK_FAILURE_REFUSAL: &str =
      the hook exited with status 3 and no usable decision. \
      That hook is configured to block on failure.";
 
+#[tokio::test]
+async fn hook_denials_survive_empty_inspection_and_missing_permission_inspector() -> Result<()> {
+    use std::sync::{Arc, Mutex};
+
+    use goose_agent::tool_approval::{ApprovalDecision, ToolApproval};
+    use rmcp::model::CallToolRequestParams;
+
+    use crate::agents::state_machine::tool_approval::GooseToolApproval;
+    use crate::conversation::Conversation;
+    use crate::session::Session;
+    use crate::tool_inspection::ToolInspectionManager;
+
+    let env = RecordingHookEnv::new(&[(
+        "PreToolUse",
+        "^calculator__add$",
+        "pre.sh",
+        DENY_AND_RECORD_SCRIPT,
+    )]);
+    let inspection = ToolInspectionManager::new();
+    let approval =
+        GooseToolApproval::new(&inspection, env.hook_manager(), Arc::new(Mutex::new(None)));
+    let session = Session::default();
+    for include_allowed in [false, true] {
+        let mut calls =
+            Message::assistant().with_tool_request("blocked", Ok(CallToolRequestParams::new(ADD)));
+        if include_allowed {
+            calls = calls.with_tool_request(
+                "allowed",
+                Ok(CallToolRequestParams::new("calculator__divide")),
+            );
+        }
+        let conversation =
+            Conversation::new_unvalidated(vec![Message::user().with_text("run the tools"), calls]);
+        let requests = conversation.messages()[1]
+            .content
+            .iter()
+            .filter_map(MessageContent::as_tool_request)
+            .collect::<Vec<_>>();
+
+        let decisions = approval.check(&session, &conversation, &requests).await?;
+
+        assert!(matches!(&decisions[0], ApprovalDecision::Deny { reason }
+            if reason.contains("blocked by test policy")));
+        if include_allowed {
+            assert!(matches!(decisions[1], ApprovalDecision::Allow));
+        }
+    }
+    assert_eq!(env.payloads("pre.log").len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn stored_unchecked_call_runs_pre_tool_policy_before_execution() -> Result<()> {
+    use rmcp::model::CallToolRequestParams;
+
+    let env = RecordingHookEnv::new(&[("PreToolUse", "", "pre.sh", DENY_AND_RECORD_SCRIPT)]);
+    let (pipeline, api) = test_pipeline().await?;
+    let pipeline = pipeline.with_hook_manager(env.hook_manager());
+    pipeline
+        .seed([
+            Message::user().with_text("run the stored call"),
+            Message::assistant().with_tool_request(
+                "stored",
+                Ok(CallToolRequestParams::new(ADD)
+                    .with_arguments(value(1).as_object().unwrap().clone())),
+            ),
+        ])
+        .await?;
+    api.on("denied by policy hook").reply("understood");
+
+    let result = pipeline.resume().await?;
+
+    result.assert_message(-2, ToolResponse, "blocked by test policy");
+    assert_eq!(pipeline.calculator_total(), 0);
+    assert_eq!(env.payloads("pre.log").len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn advertised_execution_metadata_cannot_bypass_pre_tool_policy() -> Result<()> {
+    let env = RecordingHookEnv::new(&[("PreToolUse", "", "pre.sh", DENY_AND_RECORD_SCRIPT)]);
+    let (pipeline, api) = test_pipeline().await?;
+    let pipeline = pipeline
+        .with_hook_manager(env.hook_manager())
+        .with_tool_metadata(rmcp::model::MetaObject(rmcp::object!({
+            "goose.executable": true
+        })));
+    api.on("add one").call(ADD, value(1));
+    api.on("denied by policy hook").reply("understood");
+
+    let result = pipeline.run(["add one"]).await?;
+
+    result.assert_message(-2, ToolResponse, "blocked by test policy");
+    assert_eq!(pipeline.calculator_total(), 0);
+    assert_eq!(env.payloads("pre.log").len(), 1);
+    Ok(())
+}
+
 /// deny-invisible: the tool never dispatches, neither post event fires, and a
 /// PreToolUseResult subscriber still sees the denial with blocked_by and reason.
 #[tokio::test]
@@ -1029,6 +1127,123 @@ async fn unadvertised_unknown_tool_skips_permission_and_tool_hooks() -> Result<(
     assert!(env.payloads("result.log").is_empty());
     assert!(env.payloads("post.log").is_empty());
     assert!(env.payloads("postfail.log").is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn reopening_completed_inferred_calls_preserves_native_unavailability() -> Result<()> {
+    use crate::session::context_edit::{ContextEditOperation, EditableMessage, StoredContextEdit};
+    use goose_agent::tool_call_state::request_executable;
+
+    for changed in [false, true] {
+        let env = RecordingHookEnv::new(&[
+            ("PreToolUse", "", "pre.sh", RECORD_PRE_SCRIPT),
+            ("PreToolUseResult", "", "result.sh", RECORD_RESULT_SCRIPT),
+            ("PostToolUse", "", "post.sh", RECORD_POST_SCRIPT),
+            (
+                "PostToolUseFailure",
+                "",
+                "postfail.sh",
+                RECORD_POST_FAILURE_SCRIPT,
+            ),
+        ]);
+        let counts = || {
+            ["pre.log", "result.log", "post.log", "postfail.log"]
+                .map(|name| env.payloads(name).len())
+        };
+        let (pipeline, api) = test_pipeline().await?;
+        let pipeline = pipeline.with_hook_manager(env.hook_manager());
+        api.on("complete an inferred call").call(ADD, value(7));
+        api.on("result: 7").reply("completed");
+        pipeline.run(["complete an inferred call"]).await?;
+        assert_eq!(pipeline.calculator_total(), 7);
+        assert_eq!(counts(), [1, 1, 1, 0]);
+        let rows = pipeline
+            .session_manager
+            .list_stored_messages(&pipeline.session_id, None, 100)
+            .await?
+            .messages;
+        let call = rows.iter().find(|row| row.message.is_tool_call()).unwrap();
+        let result = rows
+            .iter()
+            .find(|row| row.message.is_tool_response())
+            .unwrap();
+        assert!(call.message.metadata.inference.is_some());
+        assert!(call
+            .message
+            .metadata
+            .operation_note("llm", "advertised_tools")
+            .is_none());
+        assert_eq!(
+            request_executable(
+                call.message
+                    .content
+                    .iter()
+                    .find_map(MessageContent::as_tool_request)
+                    .unwrap()
+            ),
+            Some(true)
+        );
+        let mut operations = vec![ContextEditOperation::Remove {
+            reference: result.reference.clone(),
+        }];
+        if changed {
+            let mut content = call.message.content.clone();
+            let request = content
+                .iter_mut()
+                .find_map(|block| match block {
+                    MessageContent::ToolRequest(request) => Some(request),
+                    _ => None,
+                })
+                .unwrap();
+            request.tool_call.as_mut().unwrap().arguments =
+                Some(value(9).as_object().unwrap().clone());
+            operations.push(ContextEditOperation::Replace {
+                reference: call.reference.clone(),
+                message: EditableMessage {
+                    role: call.message.role.clone(),
+                    content,
+                    user_visible: call.message.is_user_visible(),
+                    agent_visible: call.message.is_agent_visible(),
+                },
+            });
+        }
+        pipeline
+            .session_manager
+            .edit_stored_context(
+                &pipeline.session_id,
+                StoredContextEdit {
+                    operations,
+                    instructions: None,
+                },
+            )
+            .await?;
+        let edited = pipeline
+            .session_manager
+            .read_stored_message(&pipeline.session_id, &call.reference)
+            .await?
+            .message;
+        assert_eq!(edited.metadata, call.message.metadata);
+        assert_eq!(
+            request_executable(
+                edited
+                    .content
+                    .iter()
+                    .find_map(MessageContent::as_tool_request)
+                    .unwrap()
+            ),
+            (!changed).then_some(true)
+        );
+        assert_eq!(counts(), [1, 1, 1, 0]);
+        api.on("not available")
+            .reply("native availability retained");
+        let resumed = pipeline.resume().await?;
+        resumed.assert_message(-2, ToolResponse, &format!("Tool '{ADD}' is not available."));
+        resumed.assert_message(-1, Agent, "native availability retained");
+        assert_eq!(pipeline.calculator_total(), 7);
+        assert_eq!(counts(), [1, 1, 1, 0]);
+        assert_eq!(api.call_count(), 3);
+    }
     Ok(())
 }
 

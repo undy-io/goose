@@ -126,7 +126,7 @@ impl StoredMessageRow {
     }
 }
 
-fn parse_message_reference(reference: &str) -> Result<i64> {
+pub(super) fn parse_message_reference(reference: &str) -> Result<i64> {
     reference
         .parse::<i64>()
         .ok()
@@ -3467,33 +3467,39 @@ impl SessionStorage {
 
         let pool = self.pool().await?;
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-        let rows = sqlx::query_as::<_, (i64, String)>(
-            "SELECT id, content_json FROM messages \
-             WHERE session_id = ? \
-             ORDER BY message_order DESC, id DESC \
-             LIMIT 100",
-        )
-        .bind(session_id)
-        .fetch_all(&mut *tx)
-        .await?;
-
-        for (row_id, content_json) in rows {
-            let mut content: Vec<MessageContent> = serde_json::from_str(&content_json)?;
-            let Some(tool_request) = content.iter_mut().find_map(|block| match block {
-                MessageContent::ToolRequest(request) if request.id == tool_call_id => Some(request),
-                _ => None,
-            }) else {
-                continue;
-            };
-            tool_request.tool_meta = Some(merge_tool_meta(tool_request.tool_meta.take(), &patch));
-
-            sqlx::query("UPDATE messages SET content_json = ? WHERE id = ?")
-                .bind(serde_json::to_string(&content)?)
-                .bind(row_id)
-                .execute(&mut *tx)
-                .await?;
-            break;
-        }
+        let updated = {
+            let mut rows = sqlx::query_as::<_, (i64, String)>(
+                "SELECT id, content_json FROM messages \
+                 WHERE session_id = ? \
+                 ORDER BY message_order DESC, id DESC",
+            )
+            .bind(session_id)
+            .fetch(&mut *tx);
+            let mut updated = None;
+            while let Some((row_id, content_json)) = rows.try_next().await? {
+                let mut content: Vec<MessageContent> = serde_json::from_str(&content_json)?;
+                let Some(tool_request) = content.iter_mut().find_map(|block| match block {
+                    MessageContent::ToolRequest(request) if request.id == tool_call_id => {
+                        Some(request)
+                    }
+                    _ => None,
+                }) else {
+                    continue;
+                };
+                tool_request.tool_meta =
+                    Some(merge_tool_meta(tool_request.tool_meta.take(), &patch));
+                updated = Some((row_id, serde_json::to_string(&content)?));
+                break;
+            }
+            updated
+        };
+        let (row_id, content_json) = updated
+            .ok_or_else(|| anyhow::anyhow!("tool request not found in session: {tool_call_id}"))?;
+        sqlx::query("UPDATE messages SET content_json = ? WHERE id = ?")
+            .bind(content_json)
+            .bind(row_id)
+            .execute(&mut *tx)
+            .await?;
 
         tx.commit().await?;
         Ok(())
@@ -3971,6 +3977,67 @@ mod tests {
             .map(|request| request.tool_meta.is_some())
             .collect();
         assert_eq!(patched, [false, true]);
+    }
+
+    #[tokio::test]
+    async fn tool_request_meta_reaches_past_one_hundred_rows_and_refuses_missing_calls() {
+        let root = TempDir::new().unwrap();
+        let sm = SessionManager::new(root.path().to_path_buf());
+        let session = sm
+            .create_session(
+                root.path().to_path_buf(),
+                "Long turn".into(),
+                SessionType::User,
+                GooseMode::default(),
+            )
+            .await
+            .unwrap();
+        sm.add_message(
+            &session.id,
+            &Message::assistant()
+                .with_tool_request("old-call", Ok(CallToolRequestParams::new("tool"))),
+        )
+        .await
+        .unwrap();
+        for _ in 0..101 {
+            sm.add_message(&session.id, &Message::assistant().with_text("later"))
+                .await
+                .unwrap();
+        }
+        sm.update_tool_request_meta(
+            &session.id,
+            "old-call",
+            serde_json::json!({"goose.executable": true}),
+        )
+        .await
+        .unwrap();
+        let before = sm.get_session(&session.id, true).await.unwrap();
+        let request = before.conversation.as_ref().unwrap().messages()[0].content[0]
+            .as_tool_request()
+            .unwrap();
+        assert_eq!(
+            goose_agent::tool_call_state::request_executable(request),
+            Some(true)
+        );
+        let error = sm
+            .update_tool_request_meta(
+                &session.id,
+                "missing-call",
+                serde_json::json!({"goose.executable": true}),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("tool request not found"));
+        assert_eq!(
+            serde_json::to_value(before.conversation).unwrap(),
+            serde_json::to_value(
+                sm.get_session(&session.id, true)
+                    .await
+                    .unwrap()
+                    .conversation
+            )
+            .unwrap()
+        );
     }
 
     #[tokio::test]

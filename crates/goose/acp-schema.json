@@ -1523,6 +1523,226 @@
       ],
       "description": "Structural facts about one content block; excludes bodies, arguments and results."
     },
+    "StoredContextEditRequest_unstable": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "operations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/StoredContextEditOperation"
+          }
+        },
+        "instructions": {
+          "$ref": "#/$defs/StoredContextEditInstructions",
+          "description": "Omit to preserve instructions. When present, replace both persisted fields."
+        }
+      },
+      "required": [
+        "sessionId",
+        "operations"
+      ],
+      "description": "Atomically edit persisted context while its live native owner acknowledges pause.",
+      "x-side": "agent",
+      "x-method": "_goose/unstable/session/context/edit"
+    },
+    "StoredContextEditOperation": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "op": {
+              "type": "string",
+              "const": "insert"
+            },
+            "before": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Omit or use null to append; otherwise insert before this occurrence."
+            },
+            "message": {
+              "$ref": "#/$defs/StoredContextEditableMessage"
+            }
+          },
+          "required": [
+            "op",
+            "message"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "op": {
+              "type": "string",
+              "const": "replace"
+            },
+            "reference": {
+              "type": "string"
+            },
+            "message": {
+              "$ref": "#/$defs/StoredContextEditableMessage"
+            }
+          },
+          "required": [
+            "op",
+            "reference",
+            "message"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "op": {
+              "type": "string",
+              "const": "remove"
+            },
+            "reference": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "reference"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "op": {
+              "type": "string",
+              "const": "move"
+            },
+            "reference": {
+              "type": "string"
+            },
+            "before": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Omit or use null to append."
+            }
+          },
+          "required": [
+            "op",
+            "reference"
+          ]
+        }
+      ]
+    },
+    "StoredContextEditableMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "role": {
+          "$ref": "#/$defs/StoredContextEditRole"
+        },
+        "content": {
+          "type": "array",
+          "items": {},
+          "description": "Native Goose content blocks, as returned by the explicit message read method."
+        },
+        "userVisible": {
+          "type": "boolean"
+        },
+        "agentVisible": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "role",
+        "content",
+        "userVisible",
+        "agentVisible"
+      ]
+    },
+    "StoredContextEditRole": {
+      "type": "string",
+      "enum": [
+        "user",
+        "assistant"
+      ]
+    },
+    "StoredContextEditInstructions": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "systemPromptOverride": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Required; null clears the persisted override."
+        },
+        "systemPromptExtras": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/StoredContextEditInstructionExtra"
+          }
+        }
+      },
+      "required": [
+        "systemPromptOverride",
+        "systemPromptExtras"
+      ]
+    },
+    "StoredContextEditInstructionExtra": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "key",
+        "text"
+      ]
+    },
+    "StoredContextEditResponse_unstable": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "results": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/StoredContextEditResult"
+          },
+          "description": "One occurrence reference per operation, in operation order."
+        }
+      },
+      "required": [
+        "sessionId",
+        "results"
+      ],
+      "x-side": "agent",
+      "x-method": "_goose/unstable/session/context/edit"
+    },
+    "StoredContextEditResult": {
+      "type": "object",
+      "properties": {
+        "reference": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "reference"
+      ]
+    },
     "StoredContextMessageReadRequest_unstable": {
       "type": "object",
       "properties": {
@@ -7711,6 +7931,15 @@
                 {
                   "allOf": [
                     {
+                      "$ref": "#/$defs/StoredContextEditRequest_unstable"
+                    }
+                  ],
+                  "description": "Params for _goose/unstable/session/context/edit",
+                  "title": "StoredContextEditRequest_unstable"
+                },
+                {
+                  "allOf": [
+                    {
                       "$ref": "#/$defs/StoredContextMessageReadRequest_unstable"
                     }
                   ],
@@ -8733,6 +8962,14 @@
                         }
                       ],
                       "title": "StoredContextMessagesListResponse_unstable"
+                    },
+                    {
+                      "allOf": [
+                        {
+                          "$ref": "#/$defs/StoredContextEditResponse_unstable"
+                        }
+                      ],
+                      "title": "StoredContextEditResponse_unstable"
                     },
                     {
                       "allOf": [

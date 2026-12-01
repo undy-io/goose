@@ -1,5 +1,140 @@
 use super::*;
+use crate::agents::ContextEditControlError;
+use crate::session::context_edit::{
+    ContextEditOperation, ContextInstructionExtra, ContextInstructions, EditError, EditFailure,
+    EditableMessage, StoredContextEdit,
+};
 use crate::session::session_manager::{StoredContextError, StoredMessage};
+
+fn native_edit_message(
+    message: StoredContextEditableMessage,
+    operation_index: usize,
+) -> Result<EditableMessage, agent_client_protocol::Error> {
+    let content = crate::conversation::message::deserialize_sanitized_content(
+        serde_json::Value::Array(message.content),
+    )
+    .map_err(|_| {
+        agent_client_protocol::Error::invalid_params().data(serde_json::json!({
+            "operationIndex": operation_index,
+            "field": "message.content",
+            "message": "invalid native message content"
+        }))
+    })?;
+    Ok(EditableMessage {
+        role: match message.role {
+            StoredContextEditRole::User => Role::User,
+            StoredContextEditRole::Assistant => Role::Assistant,
+        },
+        content,
+        user_visible: message.user_visible,
+        agent_visible: message.agent_visible,
+    })
+}
+
+fn native_edit(
+    req: StoredContextEditRequest,
+) -> Result<StoredContextEdit, agent_client_protocol::Error> {
+    let operations = req
+        .operations
+        .into_iter()
+        .enumerate()
+        .map(|(index, operation)| {
+            Ok(match operation {
+                StoredContextEditOperation::Insert { before, message } => {
+                    ContextEditOperation::Insert {
+                        before,
+                        message: native_edit_message(message, index)?,
+                    }
+                }
+                StoredContextEditOperation::Replace { reference, message } => {
+                    ContextEditOperation::Replace {
+                        reference,
+                        message: native_edit_message(message, index)?,
+                    }
+                }
+                StoredContextEditOperation::Remove { reference } => {
+                    ContextEditOperation::Remove { reference }
+                }
+                StoredContextEditOperation::Move { reference, before } => {
+                    ContextEditOperation::Move { reference, before }
+                }
+            })
+        })
+        .collect::<Result<Vec<_>, agent_client_protocol::Error>>()?;
+    Ok(StoredContextEdit {
+        operations,
+        instructions: req.instructions.map(|instructions| ContextInstructions {
+            system_prompt_override: instructions.system_prompt_override,
+            system_prompt_extras: instructions
+                .system_prompt_extras
+                .into_iter()
+                .map(|extra| ContextInstructionExtra {
+                    key: extra.key,
+                    text: extra.text,
+                })
+                .collect(),
+        }),
+    })
+}
+
+fn edit_storage_data(error: &EditError) -> serde_json::Value {
+    let mut data = serde_json::json!({"message": error.to_string()});
+    let cause = match error {
+        EditError::Storage(error) => Some(error),
+        EditError::Unavailable(error) => error.downcast_ref::<sqlx::Error>(),
+        _ => None,
+    };
+    if let Some(cause) = cause {
+        data["storageCause"] = cause.to_string().into();
+    }
+    data
+}
+
+fn edit_error(error: anyhow::Error, session_id: &str) -> agent_client_protocol::Error {
+    use agent_client_protocol::Error;
+    if let Some(error) = error.downcast_ref::<ContextEditControlError>() {
+        return Error::invalid_request().data(error.to_string());
+    }
+    match error.downcast_ref::<EditFailure>() {
+        Some(EditFailure::NotCommitted(error)) => match error {
+            EditError::EmptyBatch
+            | EditError::InvalidReference
+            | EditError::DuplicateInstructionKey => Error::invalid_params().data(error.to_string()),
+            EditError::SessionNotFound => Error::resource_not_found(Some(session_id.to_owned())),
+            EditError::MessageNotFound(reference) => {
+                Error::resource_not_found(Some(reference.clone()))
+            }
+            EditError::StaleApprovals(approvals) => {
+                Error::invalid_request().data(serde_json::json!({
+                    "message": error.to_string(),
+                    "staleApprovals": approvals.iter().map(|approval| serde_json::json!({
+                        "reference": approval.reference,
+                        "operationIndex": approval.operation_index,
+                        "toolCallId": approval.tool_call_id,
+                    })).collect::<Vec<_>>()
+                }))
+            }
+            _ => Error::internal_error().data(edit_storage_data(error)),
+        },
+        Some(EditFailure::Unsettled { source, cleanup }) => {
+            let mut data = serde_json::json!({
+                "message": "context edit settlement is unknown",
+                "cause": source.to_string(),
+            });
+            if let Some(primary) = source.downcast_ref::<EditError>() {
+                data["primary"] = edit_storage_data(primary);
+                if let Some(rollback) = source.downcast_ref::<sqlx::Error>() {
+                    data["rollbackCause"] = rollback.to_string().into();
+                }
+            }
+            if let Some(cleanup) = cleanup {
+                data["cleanupCause"] = cleanup.to_string().into();
+            }
+            Error::internal_error().data(data)
+        }
+        None => Error::internal_error().data("context edit task ended before reporting settlement"),
+    }
+}
 
 fn inspection_error(
     error: anyhow::Error,
@@ -96,6 +231,27 @@ fn describe_message(stored: StoredMessage) -> StoredContextMessageMetadata {
 }
 
 impl AcpConnection {
+    pub(super) async fn on_edit_stored_context(
+        &self,
+        req: StoredContextEditRequest,
+    ) -> Result<StoredContextEditResponse, agent_client_protocol::Error> {
+        let session_id = req.session_id.clone();
+        let edit = native_edit(req)?;
+        let outcome = self
+            .services
+            .edit_stored_context(session_id.clone(), edit)
+            .await
+            .map_err(|error| edit_error(error, &session_id))?;
+        Ok(StoredContextEditResponse {
+            session_id,
+            results: outcome
+                .results
+                .into_iter()
+                .map(|reference| StoredContextEditResult { reference })
+                .collect(),
+        })
+    }
+
     pub(super) async fn on_list_stored_context_messages(
         &self,
         req: StoredContextMessagesListRequest,
@@ -199,6 +355,230 @@ mod tests {
         .await
         .unwrap();
         (root, connection, session.id)
+    }
+
+    #[test]
+    fn edit_conversion_preserves_native_payloads_and_redacts_parser_failures() {
+        let expected = vec![
+            MessageContent::tool_response(
+                "resource",
+                Ok(serde_json::from_value(json!({
+                    "content":[{"type":"resource", "resource":{
+                        "uri":"file:///native", "mimeType":"text/plain", "text":"resource body",
+                        "_meta":{"native":"resource metadata"}
+                    }}],
+                    "structuredContent":{"native":[1,2]}, "_meta":{"native":"result metadata"}
+                }))
+                .unwrap()),
+            ),
+            MessageContent::tool_response(
+                "error",
+                Err(rmcp::model::ErrorData::invalid_params(
+                    "native error",
+                    Some(json!({"native":"error data"})),
+                )),
+            ),
+            MessageContent::text("sanitized"),
+        ];
+        let mut content = serde_json::to_value(&expected).unwrap();
+        content[2]["text"] = json!("san\u{e0041}itized");
+        let mut ordinary = serde_json::to_value(Message::assistant()).unwrap();
+        ordinary["content"] = content.clone();
+        let expected: Message = serde_json::from_value(ordinary).unwrap();
+        let mut request = json!({"sessionId":"session", "operations":[{"op":"insert", "message":{
+            "role":"assistant", "content":content, "userVisible":false, "agentVisible":true
+        }}]});
+        let native = native_edit(serde_json::from_value(request.clone()).unwrap()).unwrap();
+        let ContextEditOperation::Insert { message, .. } = &native.operations[0] else {
+            panic!()
+        };
+        assert_eq!(message.content, expected.content);
+        let resource = serde_json::to_value(&message.content[0]).unwrap();
+        let result = &resource["toolResult"]["value"];
+        assert_eq!(
+            result["content"][0]["resource"],
+            json!({
+                "uri":"file:///native", "mimeType":"text/plain", "text":"resource body",
+                "_meta":{"native":"resource metadata"}
+            })
+        );
+        assert_eq!(result["structuredContent"], json!({"native":[1,2]}));
+        assert_eq!(result["_meta"], json!({"native":"result metadata"}));
+        assert!(!message.user_visible && message.agent_visible);
+        let canary = "private-native-parser-value";
+        request["operations"][0]["message"]["content"][0] = json!({"type":canary});
+        let error = native_edit(serde_json::from_value(request).unwrap()).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidParams);
+        assert_eq!(error.data.as_ref().unwrap()["operationIndex"], 0);
+        assert!(!serde_json::to_string(&error).unwrap().contains(canary));
+    }
+
+    #[test_case::test_case("\u{0958}", "\u{0915}\u{093c}", 0; "normalization expansion")]
+    #[test_case::test_case("\u{e0041}", "", 4; "tag removal")]
+    #[test_case::test_case(
+        "\u{0958}\u{0958}\u{e0041}",
+        "\u{0915}\u{093c}\u{0915}\u{093c}",
+        4; "normalization expansion and tag removal"
+    )]
+    #[test_case::test_case("a\u{030a}", "å", 0; "normalization contraction")]
+    fn edit_sanitization_logs_no_bodies_even_when_a_later_operation_is_invalid(
+        input: &str,
+        expected: &str,
+        removed_count: u64,
+    ) {
+        let output = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .without_time()
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(Arc::new(output.reopen().unwrap()))
+            .finish();
+        let canary = "private-edit-log-canary";
+        let mut request = json!({"sessionId":"session", "operations":[{"op":"insert", "message":{
+            "role":"assistant", "content":[{"type":"text", "text":format!("{canary}{input}")}],
+            "userVisible":true, "agentVisible":true
+        }}]});
+        let error = tracing::subscriber::with_default(subscriber, || {
+            let native = native_edit(serde_json::from_value(request.clone()).unwrap()).unwrap();
+            let ContextEditOperation::Insert { message, .. } = &native.operations[0] else {
+                panic!("expected insert")
+            };
+            assert_eq!(
+                message.content,
+                vec![MessageContent::text(format!("{canary}{expected}"))]
+            );
+            request["operations"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"op":"insert", "message":{
+                    "role":"assistant", "content":[{"type":canary}],
+                    "userVisible":true, "agentVisible":true
+                }}));
+            native_edit(serde_json::from_value(request).unwrap()).unwrap_err()
+        });
+        assert_eq!(error.code, ErrorCode::InvalidParams);
+        assert_eq!(error.data.as_ref().unwrap()["operationIndex"], 1);
+        assert!(!serde_json::to_string(&error).unwrap().contains(canary));
+        let logs = std::fs::read_to_string(output.path()).unwrap();
+        assert!(!logs.contains(canary));
+        let events: Vec<serde_json::Value> = logs
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .filter(|event: &serde_json::Value| {
+                event["fields"]["message"]
+                    == "Unicode Tags sanitized during Message deserialization"
+            })
+            .collect();
+        assert_eq!(events.len(), 2);
+        for event in events {
+            assert_eq!(
+                event["fields"]["message"],
+                "Unicode Tags sanitized during Message deserialization"
+            );
+            assert_eq!(event["fields"]["removed_count"], removed_count);
+            assert!(event["fields"].get("original").is_none());
+            assert!(event["fields"].get("sanitized").is_none());
+        }
+    }
+
+    #[test]
+    fn edit_errors_keep_categories_resources_and_independent_safe_causes() {
+        for error in [
+            EditError::EmptyBatch,
+            EditError::InvalidReference,
+            EditError::DuplicateInstructionKey,
+        ] {
+            assert_eq!(
+                edit_error(EditFailure::NotCommitted(error).into(), "session").code,
+                ErrorCode::InvalidParams
+            );
+        }
+        for (error, uri) in [
+            (EditError::SessionNotFound, "session"),
+            (EditError::MessageNotFound("17".into()), "17"),
+        ] {
+            let error = edit_error(EditFailure::NotCommitted(error).into(), "session");
+            assert_eq!(error.code, ErrorCode::ResourceNotFound);
+            assert_eq!(error.data, Some(json!({"uri":uri})));
+        }
+        let stale = edit_error(
+            EditFailure::NotCommitted(EditError::StaleApprovals(vec![
+                crate::session::context_edit::StaleApproval {
+                    reference: Some("17".into()),
+                    operation_index: None,
+                    tool_call_id: "call".into(),
+                },
+            ]))
+            .into(),
+            "session",
+        );
+        assert_eq!(stale.code, ErrorCode::InvalidRequest);
+        assert_eq!(stale.data.unwrap()["staleApprovals"][0]["reference"], "17");
+        let canary = "private-stored-decode-body";
+        let source = anyhow::Error::new(sqlx::Error::Protocol("rollback failed".into())).context(
+            EditError::StoredMessage {
+                reference: "17".into(),
+                source: anyhow::anyhow!(canary),
+            },
+        );
+        let error = edit_error(
+            EditFailure::Unsettled {
+                source,
+                cleanup: Some(sqlx::Error::Protocol("close failed".into())),
+            }
+            .into(),
+            "session",
+        );
+        assert_eq!(error.code, ErrorCode::InternalError);
+        let data = error.data.unwrap();
+        assert!(data["rollbackCause"]
+            .as_str()
+            .unwrap()
+            .contains("rollback failed"));
+        assert!(data["cleanupCause"]
+            .as_str()
+            .unwrap()
+            .contains("close failed"));
+        assert!(!data.to_string().contains(canary));
+        let error = edit_error(
+            EditFailure::NotCommitted(EditError::Storage(sqlx::Error::Protocol(
+                "primary SQL failure".into(),
+            )))
+            .into(),
+            "session",
+        );
+        assert!(error.data.unwrap()["storageCause"]
+            .as_str()
+            .unwrap()
+            .contains("primary SQL failure"));
+    }
+
+    #[tokio::test]
+    async fn edit_control_rejections_keep_actionable_native_diagnostics() {
+        let (_root, connection, session_id) = fixture().await;
+        let request = || {
+            serde_json::from_value(json!({"sessionId":session_id,
+            "operations":[], "instructions":{"systemPromptOverride":null, "systemPromptExtras":[]}
+        })).unwrap()
+        };
+        let error = connection
+            .on_edit_stored_context(request())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+        assert!(error.data.unwrap().as_str().unwrap().contains("not owned"));
+        connection.services.touch_session(&session_id).await;
+        let error = connection
+            .on_edit_stored_context(request())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+        assert!(error
+            .data
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("acknowledged pause"));
     }
 
     #[tokio::test]

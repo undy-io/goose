@@ -549,3 +549,527 @@ async fn approval_answer_settles_pause_and_cancel_finalizes_unstarted_tool() -> 
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn edited_offered_call_reenters_hooks_and_approval_before_execution() -> Result<()> {
+    use crate::config::GooseMode;
+    use crate::conversation::message::MessageContent;
+    use crate::permission::Permission;
+    use crate::session::context_edit::{
+        ContextEditOperation, ContextInstructionExtra, ContextInstructions, EditableMessage,
+        StoredContextEdit,
+    };
+    use goose_agent::tool_call_state::{request_executable, EXECUTABLE_KEY};
+    use serde_json::json;
+
+    let hooks = HookTestEnv::new("PreToolUse", RECORD_AND_ALLOW_SCRIPT);
+    let (pipeline, api) = test_pipeline().await?;
+    let pipeline = pipeline
+        .with_hook_manager(hooks.hook_manager())
+        .with_goose_mode(GooseMode::Approve)
+        .await;
+    let services = pipeline.services().await.clone();
+    let control = services.runtime.ensure_control(&pipeline.session_id);
+    let response = api.on("edit an offered call").hold_call(ADD, value(7));
+    api.on("result: 9").reply("finished after edit");
+    let cancel = CancellationToken::new();
+    struct Release(super::dummy_api::ResponseGate, CancellationToken);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.release();
+            self.1.cancel();
+        }
+    }
+    let _release = Release(response.clone(), cancel.clone());
+    let reply = start_reply(
+        services.clone(),
+        pipeline.session_id.clone(),
+        "edit an offered call",
+        cancel,
+    );
+    tokio::time::timeout(Duration::from_secs(10), response.entered()).await?;
+    control.request_pause(|| false)?;
+    response.release();
+    observed(|| control.snapshot(&pipeline.session_id, None).phase == SessionControlPhase::Paused)
+        .await;
+    let stored = pipeline
+        .session_manager
+        .list_stored_messages(&pipeline.session_id, None, 100)
+        .await?
+        .messages
+        .into_iter()
+        .find(|row| row.message.is_tool_call())
+        .unwrap();
+    let original = stored.message.clone();
+    let mut content = original.content.clone();
+    let call_id = {
+        let MessageContent::ToolRequest(request) = &mut content[0] else {
+            panic!("expected the actual inferred request")
+        };
+        request.tool_call.as_mut().unwrap().arguments = Some(value(9).as_object().unwrap().clone());
+        request.tool_meta.get_or_insert_with(|| json!({}))[EXECUTABLE_KEY] = json!(true);
+        request.id.clone()
+    };
+    content.insert(0, MessageContent::text("edited context marker"));
+    let receipt = services
+        .edit_stored_context(
+            pipeline.session_id.clone(),
+            StoredContextEdit {
+                operations: vec![ContextEditOperation::Replace {
+                    reference: stored.reference.clone(),
+                    message: EditableMessage {
+                        role: original.role.clone(),
+                        content,
+                        user_visible: original.is_user_visible(),
+                        agent_visible: original.is_agent_visible(),
+                    },
+                }],
+                instructions: Some(ContextInstructions {
+                    system_prompt_override: Some("edited system marker".into()),
+                    system_prompt_extras: vec![ContextInstructionExtra {
+                        key: "management".into(),
+                        text: "edited instruction extra".into(),
+                    }],
+                }),
+            },
+        )
+        .await?;
+    assert_eq!(
+        receipt.results.as_slice(),
+        std::slice::from_ref(&stored.reference)
+    );
+    let edited = pipeline
+        .session_manager
+        .read_stored_message(&pipeline.session_id, &stored.reference)
+        .await?
+        .message;
+    assert_eq!(edited.id, original.id);
+    assert_eq!(edited.created, original.created);
+    assert_eq!(
+        request_executable(edited.content[1].as_tool_request().unwrap()),
+        None
+    );
+    assert_eq!(
+        services.control_status(&pipeline.session_id)?.phase,
+        SessionControlPhase::Paused
+    );
+    assert_eq!(pipeline.calculator_total(), 0);
+    assert_eq!(api.call_count(), 1);
+    assert!(hooks.payloads().is_empty());
+    services.control_resume(&pipeline.session_id)?;
+    let confirmations = services.runtime.confirmations.session(&pipeline.session_id);
+    observed(|| confirmations.contains_request(&call_id)).await;
+    assert_eq!(pipeline.calculator_total(), 0);
+    assert_eq!(hooks.payloads().len(), 1);
+    assert_eq!(hooks.payloads()[0]["tool_input"], value(9));
+    services
+        .submit_tool_confirmation(&pipeline.session_id, &call_id, Permission::AllowOnce)
+        .await?;
+    tokio::time::timeout(Duration::from_secs(10), reply).await???;
+    assert_eq!(pipeline.calculator_total(), 9);
+    assert_eq!(api.call_count(), 2);
+    let calls = api.calls();
+    let last = calls.last().unwrap();
+    assert!(last.system_contains("edited system marker"));
+    assert!(last.system_contains("edited instruction extra"));
+    assert!(last.input_contains("edited context marker"));
+    assert_eq!(hooks.payloads().len(), 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn historical_approval_entry_cannot_authorize_the_actual_offered_call() -> Result<()> {
+    use crate::agents::tool_confirmation_coordinator::ConfirmationAnswer;
+    use crate::config::GooseMode;
+    use crate::conversation::message::MessageContent;
+    use crate::permission::Permission;
+    use crate::session::context_edit::{
+        ContextEditOperation, ContextInstructions, EditError, EditFailure, EditableMessage,
+        StoredContextEdit,
+    };
+    use goose_agent::tool_approval::confirmation_response_message;
+    use rmcp::model::CallToolResult;
+
+    let hooks = HookTestEnv::new("PreToolUse", RECORD_AND_ALLOW_SCRIPT);
+    let (pipeline, api) = test_pipeline().await?;
+    let pipeline = pipeline
+        .with_hook_manager(hooks.hook_manager())
+        .with_goose_mode(GooseMode::Approve)
+        .await;
+    let services = pipeline.services().await.clone();
+    let id = &pipeline.session_id;
+    let response = api.on("merge offered history").hold_call(ADD, value(7));
+    api.on("result: 7").reply("finished with fresh consent");
+    let cancel = CancellationToken::new();
+    struct Release(super::dummy_api::ResponseGate, CancellationToken);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.release();
+            self.1.cancel();
+        }
+    }
+    let _release = Release(response.clone(), cancel.clone());
+    let reply = start_reply(
+        services.clone(),
+        id.clone(),
+        "merge offered history",
+        cancel,
+    );
+    tokio::time::timeout(Duration::from_secs(10), response.entered()).await?;
+    services.control_pause(id)?;
+    response.release();
+    observed(|| services.control_status(id).unwrap().phase == SessionControlPhase::Paused).await;
+    let rows = pipeline
+        .session_manager
+        .list_stored_messages(id, None, 100)
+        .await?
+        .messages;
+    let kickoff = &rows
+        .iter()
+        .find(|row| row.message.as_concat_text() == "merge offered history")
+        .unwrap()
+        .reference;
+    let offered = rows.iter().find(|row| row.message.is_tool_call()).unwrap();
+    let request = offered
+        .message
+        .content
+        .iter()
+        .find_map(MessageContent::as_tool_request)
+        .unwrap();
+    let call_id = request.id.clone();
+    let mut old = request.clone();
+    old.tool_call.as_mut().unwrap().arguments = Some(value(1).as_object().unwrap().clone());
+    let history = [
+        Message::user().with_text("earlier kickoff"),
+        Message::assistant().with_content(MessageContent::ToolRequest(old)),
+        Message::assistant()
+            .with_action_required(
+                call_id.clone(),
+                ADD.into(),
+                value(1).as_object().unwrap().clone(),
+                None,
+            )
+            .user_only(),
+        confirmation_response_message(&call_id, Permission::AllowOnce),
+        Message::user().with_tool_response(call_id.clone(), Ok(CallToolResult::success(vec![]))),
+    ];
+    let instructions = |text: &str| {
+        Some(ContextInstructions {
+            system_prompt_override: Some(text.into()),
+            system_prompt_extras: vec![],
+        })
+    };
+    let inserted = services
+        .edit_stored_context(
+            id.clone(),
+            StoredContextEdit {
+                operations: history
+                    .into_iter()
+                    .map(|message| ContextEditOperation::Insert {
+                        before: Some(kickoff.clone()),
+                        message: EditableMessage {
+                            role: message.role.clone(),
+                            user_visible: message.is_user_visible(),
+                            agent_visible: message.is_agent_visible(),
+                            content: message.content,
+                        },
+                    })
+                    .collect(),
+                instructions: instructions("retained instruction"),
+            },
+        )
+        .await?;
+    let confirmations = services.runtime.confirmations.session(id);
+    confirmations.register_request("unrelated".into());
+    let retained = ConfirmationAnswer::StateMachine(Permission::AllowOnce);
+    confirmations.record_answer("unrelated", retained.clone())?;
+    let before = pipeline.session().await?;
+    let merge = || {
+        [
+            kickoff.clone(),
+            inserted.results[1].clone(),
+            inserted.results[4].clone(),
+        ]
+        .into_iter()
+        .map(|reference| ContextEditOperation::Remove { reference })
+        .collect::<Vec<_>>()
+    };
+    let error = services
+        .edit_stored_context(
+            id.clone(),
+            StoredContextEdit {
+                operations: merge(),
+                instructions: instructions("must roll back"),
+            },
+        )
+        .await
+        .unwrap_err();
+    let Some(EditFailure::NotCommitted(EditError::StaleApprovals(stale))) =
+        error.downcast_ref::<EditFailure>()
+    else {
+        panic!("expected stale historical approvals: {error}")
+    };
+    assert_eq!(stale.len(), 2);
+    let stale_refs = stale
+        .iter()
+        .map(|record| record.reference.clone().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(stale_refs, inserted.results[2..4]);
+    assert!(stale.iter().all(|record| record.tool_call_id == call_id));
+    let after = pipeline.session().await?;
+    assert_eq!(after.conversation, before.conversation);
+    assert_eq!(
+        after.stored_message_references,
+        before.stored_message_references
+    );
+    assert_eq!(after.system_prompt_override, before.system_prompt_override);
+    assert_eq!(after.system_prompt_extras, before.system_prompt_extras);
+    assert_eq!(confirmations.answer("unrelated"), Some(retained));
+    assert!(!confirmations.contains_request(&call_id));
+    assert_eq!(
+        services.control_status(id)?.phase,
+        SessionControlPhase::Paused
+    );
+    assert!(services.control_status(id)?.detail.is_none());
+    assert_eq!(pipeline.calculator_total(), 0);
+    assert!(hooks.payloads().is_empty());
+    let mut corrected = merge();
+    corrected.extend(
+        inserted.results[2..4]
+            .iter()
+            .cloned()
+            .map(|reference| ContextEditOperation::Remove { reference }),
+    );
+    services
+        .edit_stored_context(
+            id.clone(),
+            StoredContextEdit {
+                operations: corrected,
+                instructions: None,
+            },
+        )
+        .await?;
+    let current = pipeline
+        .session_manager
+        .read_stored_message(id, &offered.reference)
+        .await?
+        .message;
+    assert_eq!(current, offered.message);
+    services.control_resume(id)?;
+    observed(|| confirmations.contains_request(&call_id)).await;
+    assert!(confirmations.answer(&call_id).is_none());
+    assert_eq!(pipeline.calculator_total(), 0);
+    assert_eq!(hooks.payloads().len(), 1);
+    assert_eq!(hooks.payloads()[0]["tool_input"], value(7));
+    services
+        .submit_tool_confirmation(id, &call_id, Permission::AllowOnce)
+        .await?;
+    tokio::time::timeout(Duration::from_secs(10), reply).await???;
+    assert_eq!(pipeline.calculator_total(), 7);
+    assert_eq!(api.call_count(), 2);
+    assert_eq!(hooks.payloads().len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn sequential_edits_retire_approvals_before_reopening_a_declined_call() -> Result<()> {
+    use super::calculator_extension::DIVIDE;
+    use crate::agents::tool_confirmation_coordinator::ConfirmationAnswer;
+    use crate::config::permission::{PermissionLevel, PermissionManager};
+    use crate::config::GooseMode;
+    use crate::conversation::message::{ActionRequiredData, MessageContent};
+    use crate::permission::Permission;
+    use crate::session::context_edit::{
+        ContextEditOperation, ContextInstructions, EditError, EditFailure, StoredContextEdit,
+    };
+
+    let hooks = HookTestEnv::new("PreToolUse", RECORD_AND_ALLOW_SCRIPT);
+    let (pipeline, api) = test_pipeline().await?;
+    let pipeline = pipeline
+        .with_hook_manager(hooks.hook_manager())
+        .with_goose_mode(GooseMode::Approve)
+        .await;
+    pipeline.set_permission(ADD, PermissionLevel::AskBefore);
+    api.on("earlier division")
+        .calls([("reused", DIVIDE, value(2))]);
+    api.on("result: 0").reply("earlier division complete");
+    pipeline.run(["earlier division"]).await?;
+    pipeline.confirm("reused", Permission::AlwaysAllow).await?;
+    pipeline.resume().await?;
+    let old = pipeline
+        .session_manager
+        .list_stored_messages(&pipeline.session_id, None, 100)
+        .await?
+        .messages;
+    let old_call = old.iter().find(|row| row.message.is_tool_call()).unwrap();
+    let old_result = old
+        .iter()
+        .find(|row| row.message.get_tool_response_ids().contains("reused"))
+        .unwrap();
+    api.on("current additions")
+        .calls([("reused", ADD, value(7)), ("sibling", ADD, value(2))]);
+    pipeline.run(["current additions"]).await?;
+    pipeline.confirm("reused", Permission::DenyOnce).await?;
+    pipeline.resume().await?;
+    let services = pipeline.services().await;
+    let id = &pipeline.session_id;
+    services.touch_session(id).await;
+    assert_eq!(
+        services.control_pause(id)?.phase,
+        SessionControlPhase::Paused
+    );
+    let rows = pipeline
+        .session_manager
+        .list_stored_messages(id, None, 100)
+        .await?
+        .messages;
+    let kickoff = rows
+        .iter()
+        .find(|row| row.message.as_concat_text() == "current additions")
+        .unwrap();
+    let offered = rows
+        .iter()
+        .find(|row| row.order > kickoff.order && row.message.is_tool_call())
+        .unwrap();
+    assert_eq!(
+        offered
+            .message
+            .content
+            .iter()
+            .filter_map(MessageContent::as_tool_request)
+            .count(),
+        2
+    );
+    assert!(offered
+        .message
+        .metadata
+        .operation_note("llm", "advertised_tools")
+        .is_some());
+    let declined = rows
+        .iter()
+        .find(|row| {
+            row.order > kickoff.order && row.message.get_tool_response_ids().contains("reused")
+        })
+        .unwrap();
+    let answer = rows
+        .iter()
+        .find(|row| row.order > kickoff.order && row.message.content.iter().any(|block| matches!(block,
+            MessageContent::ActionRequired(action) if matches!(&action.data,
+                ActionRequiredData::ToolConfirmationResponse { id, permission: Permission::DenyOnce } if id == "reused"))))
+        .unwrap();
+    let remove = |reference: &str| ContextEditOperation::Remove {
+        reference: reference.into(),
+    };
+    let batch = |operations| StoredContextEdit {
+        operations,
+        instructions: None,
+    };
+    let merge = [
+        &old_call.reference,
+        &old_result.reference,
+        &kickoff.reference,
+    ]
+    .into_iter()
+    .map(|reference| remove(reference))
+    .collect();
+    services
+        .edit_stored_context(id.clone(), batch(merge))
+        .await?;
+    let confirmations = services.runtime.confirmations.session(id);
+    confirmations.register_request("sibling".into());
+    confirmations.register_request("unrelated".into());
+    let retained = ConfirmationAnswer::StateMachine(Permission::AllowOnce);
+    confirmations.record_answer("unrelated", retained.clone())?;
+    let setting = || {
+        let manager = &services.permission_manager;
+        assert_eq!(
+            manager.get_user_permission(ADD),
+            Some(PermissionLevel::AskBefore)
+        );
+        let reloaded =
+            PermissionManager::new(manager.get_config_path().parent().unwrap().to_path_buf());
+        assert_eq!(
+            reloaded.get_user_permission(ADD),
+            Some(PermissionLevel::AskBefore)
+        );
+    };
+    setting();
+    let before = pipeline.session().await?;
+    let hook_count = hooks.payloads().len();
+    let calculator_before = pipeline.calculator_total();
+    let reopen = || vec![remove(&declined.reference), remove(&answer.reference)];
+    let error = services
+        .edit_stored_context(
+            id.clone(),
+            StoredContextEdit {
+                operations: reopen(),
+                instructions: Some(ContextInstructions {
+                    system_prompt_override: Some("must roll back".into()),
+                    system_prompt_extras: vec![],
+                }),
+            },
+        )
+        .await
+        .unwrap_err();
+    let Some(EditFailure::NotCommitted(EditError::StaleApprovals(stale))) =
+        error.downcast_ref::<EditFailure>()
+    else {
+        panic!("expected stale approvals after decision retirement: {error}")
+    };
+    assert_eq!(stale.len(), 3);
+    assert!(stale.iter().all(|record| record.tool_call_id == "reused"));
+    let after = pipeline.session().await?;
+    assert_eq!(after.conversation, before.conversation);
+    assert_eq!(
+        after.stored_message_references,
+        before.stored_message_references
+    );
+    assert_eq!(after.system_prompt_override, before.system_prompt_override);
+    assert_eq!(after.system_prompt_extras, before.system_prompt_extras);
+    assert!(confirmations.contains_request("sibling"));
+    assert!(confirmations.answer("sibling").is_none());
+    assert_eq!(confirmations.answer("unrelated"), Some(retained));
+    assert_eq!(
+        services.control_status(id)?.phase,
+        SessionControlPhase::Paused
+    );
+    assert!(services.control_status(id)?.detail.is_none());
+    assert_eq!(hooks.payloads().len(), hook_count);
+    assert_eq!(pipeline.calculator_total(), calculator_before);
+    setting();
+    let mut corrected = reopen();
+    corrected.extend(rows.iter().filter(|row| row.reference != answer.reference && row.message.content.iter().any(|block| matches!(block,
+        MessageContent::ActionRequired(action) if matches!(&action.data,
+            ActionRequiredData::ToolConfirmation { id, .. } | ActionRequiredData::ToolConfirmationResponse { id, .. } if id == "reused"))))
+        .map(|row| remove(&row.reference)));
+    services
+        .edit_stored_context(id.clone(), batch(corrected))
+        .await?;
+    assert!(confirmations.contains_request("sibling"));
+    services.control_resume(id)?;
+    pipeline.resume().await?;
+    let asking = pipeline.session().await?.conversation.unwrap();
+    assert_eq!(
+        asking
+            .messages()
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter(|block| matches!(block,
+        MessageContent::ActionRequired(action) if matches!(&action.data,
+            ActionRequiredData::ToolConfirmation { id, .. } if id == "reused")))
+            .count(),
+        1
+    );
+    assert_eq!(hooks.payloads().len(), hook_count + 1);
+    assert_eq!(pipeline.calculator_total(), calculator_before);
+    setting();
+    pipeline.confirm("reused", Permission::AllowOnce).await?;
+    pipeline.confirm("sibling", Permission::DenyOnce).await?;
+    api.on("result: 7").reply("finished with fresh consent");
+    pipeline.resume().await?;
+    assert_eq!(pipeline.calculator_total() - calculator_before, 7);
+    assert_eq!(hooks.payloads().len(), hook_count + 1);
+    assert_eq!(api.call_count(), 4);
+    setting();
+    Ok(())
+}
