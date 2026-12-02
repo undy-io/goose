@@ -60,6 +60,7 @@ struct ApiToolCall {
     id: String,
     name: String,
     arguments: String,
+    require_advertised: bool,
 }
 
 struct ApiRule {
@@ -362,6 +363,7 @@ impl<'a> ApiRuleBuilder<'a> {
                     id: id.to_string(),
                     name: name.to_string(),
                     arguments: arguments.to_string(),
+                    require_advertised: true,
                 })
                 .collect(),
         ))
@@ -432,6 +434,19 @@ impl<'a> ConfiguredResponse<'a> {
     }
 
     pub(super) fn call(self, name: impl Into<String>, arguments: Value) -> Self {
+        self.mixed_call(name, arguments.to_string(), true)
+    }
+
+    pub(super) fn unadvertised_call(self, name: impl Into<String>, arguments: Value) -> Self {
+        self.mixed_call(name, arguments.to_string(), false)
+    }
+
+    fn mixed_call(
+        self,
+        name: impl Into<String>,
+        arguments: String,
+        require_advertised: bool,
+    ) -> Self {
         let mut rules = self.api.state.rules.lock().unwrap();
         let ApiResponse::Mixed { calls, .. } = &mut rules[self.rule].response else {
             panic!("call can only follow reasoning");
@@ -439,7 +454,8 @@ impl<'a> ConfiguredResponse<'a> {
         calls.push(ApiToolCall {
             id: String::new(),
             name: name.into(),
-            arguments: arguments.to_string(),
+            arguments,
+            require_advertised,
         });
         drop(rules);
         self
@@ -450,17 +466,7 @@ impl<'a> ConfiguredResponse<'a> {
         name: impl Into<String>,
         arguments: impl Into<String>,
     ) -> Self {
-        let mut rules = self.api.state.rules.lock().unwrap();
-        let ApiResponse::Mixed { calls, .. } = &mut rules[self.rule].response else {
-            panic!("malformed_call can only follow reasoning");
-        };
-        calls.push(ApiToolCall {
-            id: String::new(),
-            name: name.into(),
-            arguments: arguments.into(),
-        });
-        drop(rules);
-        self
+        self.mixed_call(name, arguments.into(), true)
     }
 
     pub(super) fn server_error(self, error: impl Into<String>) -> &'a DummyApi {
@@ -564,7 +570,9 @@ impl DummyApiState {
             }
             ApiResponse::ToolCalls(calls) => {
                 for call in &calls {
-                    assert_tool_advertised(&body, &call.name);
+                    if call.require_advertised {
+                        assert_tool_advertised(&body, &call.name);
+                    }
                 }
                 let output_tokens = calls
                     .iter()
@@ -579,7 +587,9 @@ impl DummyApiState {
             } => {
                 let suffix = id.strip_prefix("chatcmpl-test-").unwrap();
                 for (index, call) in calls.iter_mut().enumerate() {
-                    assert_tool_advertised(&body, &call.name);
+                    if call.require_advertised {
+                        assert_tool_advertised(&body, &call.name);
+                    }
                     call.id = format!("dummy-tool-call-{suffix}-{index}");
                 }
                 let output_tokens = reasoning.chars().count()
@@ -829,6 +839,7 @@ fn tool_call_events(meta: &ResponseMeta, name: &str, arguments: &str) -> String 
             id: tool_call_id,
             name: name.to_string(),
             arguments: arguments.to_string(),
+            require_advertised: true,
         }],
     )
 }

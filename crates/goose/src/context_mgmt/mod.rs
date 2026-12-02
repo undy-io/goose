@@ -73,6 +73,12 @@ const MANUAL_COMPACT_CONTINUATION_TEXT: &str =
 Do not mention that you read a summary or that conversation summarization occurred.
 Just continue the conversation naturally based on the summarized context.";
 
+pub(crate) const COMPACTION_CONTINUATIONS: [&str; 3] = [
+    CONVERSATION_CONTINUATION_TEXT,
+    TOOL_LOOP_CONTINUATION_TEXT,
+    MANUAL_COMPACT_CONTINUATION_TEXT,
+];
+
 /// Summaries persisted before the `compaction_summary` flag existed are known
 /// by the continuation text compaction merges into them. Conversation repair
 /// may have concatenated it onto the summary text, so match the tail.
@@ -81,13 +87,9 @@ pub fn is_compaction_summary(message: &Message) -> bool {
         || (message.is_agent_visible()
             && !message.metadata.user_visible
             && message.content.iter().any(|content| match content {
-                MessageContent::Text(text) => [
-                    CONVERSATION_CONTINUATION_TEXT,
-                    TOOL_LOOP_CONTINUATION_TEXT,
-                    MANUAL_COMPACT_CONTINUATION_TEXT,
-                ]
-                .iter()
-                .any(|continuation| text.text.ends_with(continuation)),
+                MessageContent::Text(text) => COMPACTION_CONTINUATIONS
+                    .iter()
+                    .any(|continuation| text.text.ends_with(continuation)),
                 _ => false,
             }))
 }
@@ -179,8 +181,14 @@ pub async fn compact_messages(
 
     let messages_to_compact = messages.as_slice();
 
-    let (summary_message, summarization_usage, input_indices) =
-        do_compact(provider, model_config, session_id, messages_to_compact).await?;
+    let (summary_message, summarization_usage, input_indices) = summarize_conversation(
+        provider,
+        model_config,
+        session_id,
+        messages_to_compact,
+        false,
+    )
+    .await?;
 
     // Create the final message list with updated visibility metadata:
     // 1. Original messages become user_visible but not agent_visible
@@ -324,6 +332,7 @@ struct GooseCompactionModel<'a> {
     provider: &'a dyn Provider,
     model_config: &'a ModelConfig,
     session_id: &'a str,
+    observe_output: Option<&'a (dyn Fn(&Message) + Send + Sync)>,
 }
 
 #[async_trait::async_trait]
@@ -333,7 +342,7 @@ impl goose_context_management::CompactionModel for GooseCompactionModel<'_> {
         system: &str,
         messages: &[Message],
     ) -> Result<(Message, ProviderUsage), ProviderError> {
-        crate::model_config::complete_one_shot(
+        let response = crate::model_config::complete_one_shot(
             self.provider,
             self.model_config,
             self.session_id,
@@ -341,7 +350,11 @@ impl goose_context_management::CompactionModel for GooseCompactionModel<'_> {
             messages,
             &[],
         )
-        .await
+        .await?;
+        if let Some(observe) = self.observe_output {
+            observe(&response.0);
+        }
+        Ok(response)
     }
 }
 
@@ -377,40 +390,71 @@ fn compaction_templates() -> Result<goose_context_management::Templates> {
     })
 }
 
-async fn do_compact(
+pub(crate) async fn summarize_conversation(
     provider: &dyn Provider,
     model_config: &ModelConfig,
     session_id: &str,
     messages: &[Message],
+    include_archived: bool,
 ) -> Result<(Message, ProviderUsage, Vec<usize>), anyhow::Error> {
-    // Keep stale per-turn state out of the summary.
-    let (source_indices, agent_visible_messages): (Vec<_>, Vec<_>) = messages
-        .iter()
-        .enumerate()
-        .filter(|(_, msg)| !msg.is_turn_context() && msg.is_agent_visible())
-        .map(|(index, msg)| (index, msg.agent_visible_content()))
-        .filter(|(_, msg)| !msg.content.is_empty())
-        .unzip();
+    ConversationSummaryInputs::new(messages, include_archived)
+        .summarize(provider, model_config, session_id, None)
+        .await
+}
 
-    let model = GooseCompactionModel {
-        provider,
-        model_config,
-        session_id,
-    };
-    let result = goose_context_management::summarize_with_inputs(
-        &model,
-        Some(&GooseTokenEstimator),
-        &compaction_templates()?,
-        &agent_visible_messages,
-    )
-    .await?;
+pub(crate) struct ConversationSummaryInputs {
+    source_indices: Vec<usize>,
+    messages: Vec<Message>,
+}
 
-    let input_indices = result
-        .input_indices
-        .into_iter()
-        .map(|index| source_indices[index])
-        .collect();
-    Ok((result.summary.message, result.summary.usage, input_indices))
+impl ConversationSummaryInputs {
+    pub(crate) fn new(messages: &[Message], include_archived: bool) -> Self {
+        let (source_indices, messages) = messages
+            .iter()
+            .enumerate()
+            .filter(|(_, msg)| {
+                !msg.is_turn_context() && (include_archived || msg.is_agent_visible())
+            })
+            .map(|(index, msg)| (index, msg.agent_visible_content()))
+            .filter(|(_, msg)| !msg.content.is_empty())
+            .unzip();
+        Self {
+            source_indices,
+            messages,
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.messages.is_empty()
+    }
+
+    pub(crate) async fn summarize(
+        self,
+        provider: &dyn Provider,
+        model_config: &ModelConfig,
+        session_id: &str,
+        observe_output: Option<&(dyn Fn(&Message) + Send + Sync)>,
+    ) -> Result<(Message, ProviderUsage, Vec<usize>)> {
+        let model = GooseCompactionModel {
+            provider,
+            model_config,
+            session_id,
+            observe_output,
+        };
+        let result = goose_context_management::summarize_with_inputs(
+            &model,
+            Some(&GooseTokenEstimator),
+            &compaction_templates()?,
+            &self.messages,
+        )
+        .await?;
+        let input_indices = result
+            .input_indices
+            .into_iter()
+            .map(|index| self.source_indices[index])
+            .collect();
+        Ok((result.summary.message, result.summary.usage, input_indices))
+    }
 }
 
 pub use goose_context_management::format_message_for_compacting;
@@ -535,8 +579,19 @@ pub(crate) async fn summarize_tool_pair(
     tool_id: &str,
 ) -> Result<(Message, Vec<usize>)> {
     let (matching_messages, input_indices) = agent_visible_tool_pair(messages, tool_id)?;
+    let (summary, _) =
+        summarize_projected_tool_pair(provider, model_config, session_id, &matching_messages)
+            .await?;
+    Ok((summary, input_indices))
+}
 
-    let formatted = matching_messages
+pub(crate) async fn summarize_projected_tool_pair(
+    provider: &dyn Provider,
+    model_config: &ModelConfig,
+    session_id: &str,
+    messages: &[Message],
+) -> Result<(Message, ProviderUsage)> {
+    let formatted = messages
         .iter()
         .map(format_message_for_compacting)
         .collect::<Vec<_>>()
@@ -558,7 +613,7 @@ pub(crate) async fn summarize_tool_pair(
                 if that is what it was.
             "#};
 
-    let (mut response, _) = crate::model_config::complete_one_shot(
+    let (mut response, usage) = crate::model_config::complete_one_shot(
         provider,
         model_config,
         session_id,
@@ -569,10 +624,10 @@ pub(crate) async fn summarize_tool_pair(
     .await?;
 
     response.role = Role::User;
-    response.created = matching_messages.last().unwrap().created;
+    response.created = messages.last().unwrap().created;
     response.metadata = MessageMetadata::agent_only().with_compaction_summary();
 
-    Ok((response.with_generated_id(), input_indices))
+    Ok((response.with_generated_id(), usage))
 }
 
 #[cfg(test)]
@@ -638,6 +693,7 @@ mod tests {
         config: ModelConfig,
         max_tool_responses: Option<usize>,
         captured_system: std::sync::Mutex<Option<String>>,
+        system_history: std::sync::Mutex<Vec<String>>,
     }
 
     impl MockProvider {
@@ -658,6 +714,7 @@ mod tests {
                 },
                 max_tool_responses: None,
                 captured_system: std::sync::Mutex::new(None),
+                system_history: std::sync::Mutex::new(Vec::new()),
             }
         }
 
@@ -677,20 +734,14 @@ mod tests {
             &self,
             _model_config: &ModelConfig,
             system: &str,
-            messages: &[Message],
+            _messages: &[Message],
             _tools: &[Tool],
         ) -> Result<MessageStream, ProviderError> {
             *self.captured_system.lock().unwrap() = Some(system.to_string());
+            self.system_history.lock().unwrap().push(system.to_owned());
             // If max_tool_responses is set, fail if we have too many
             if let Some(max) = self.max_tool_responses {
-                let tool_response_count = messages
-                    .iter()
-                    .filter(|m| {
-                        m.content
-                            .iter()
-                            .any(|c| matches!(c, MessageContent::ToolResponse(_)))
-                    })
-                    .count();
+                let tool_response_count = system.matches("tool_response:").count();
 
                 if tool_response_count > max {
                     return Err(ProviderError::ContextLengthExceeded(format!(
@@ -791,6 +842,49 @@ mod tests {
             compaction.usage.usage.output_tokens.is_some(),
             "billable output tokens must survive the rewrite"
         );
+    }
+
+    #[tokio::test]
+    async fn summary_observer_receives_native_blocks_before_structured_rendering() {
+        let json = r#"{"current_work":"replacement"}"#;
+        for response in [
+            Message::assistant()
+                .with_thinking("reason", "signature")
+                .with_text(json),
+            Message::assistant()
+                .with_redacted_thinking("opaque")
+                .with_text(json),
+            Message::assistant()
+                .with_tool_request("call", Ok(CallToolRequestParams::new("unexpected")))
+                .with_text(json),
+            Message::assistant()
+                .with_text("{\"current_work\":")
+                .with_text("\"replacement\"}"),
+        ] {
+            let provider = MockProvider::new(response.clone(), 100_000);
+            let observed = std::sync::Mutex::new(Vec::new());
+            let observe = |message: &Message| {
+                observed.lock().unwrap().push(message.content.clone());
+            };
+            let (summary, usage, inputs) =
+                ConversationSummaryInputs::new(&[Message::user().with_text("source")], true)
+                    .summarize(
+                        &provider,
+                        &provider.config,
+                        "test-session-id",
+                        Some(&observe),
+                    )
+                    .await
+                    .unwrap();
+            assert_eq!(*observed.lock().unwrap(), [response.content]);
+            assert!(matches!(
+                summary.content.as_slice(),
+                [MessageContent::Text(_)]
+            ));
+            assert!(summary.as_concat_text().contains("replacement"));
+            assert!(usage.usage.output_tokens.is_some_and(|count| count > 0));
+            assert_eq!(inputs, [0]);
+        }
     }
 
     #[tokio::test]
@@ -1107,6 +1201,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn selected_history_bypasses_only_outer_visibility() {
+        let provider = MockProvider::new(Message::assistant().with_text("summary"), 1000);
+        let messages = [
+            Message::user()
+                .with_text("archived source")
+                .with_metadata(MessageMetadata::user_only()),
+            Message::user()
+                .with_text("stale turn context")
+                .with_metadata(MessageMetadata::user_only().with_turn_context()),
+            Message::assistant().with_content(MessageContent::Text(
+                TextContent::new("audience-hidden source")
+                    .with_annotations(Annotations::default().with_audience(vec![Role::User])),
+            )),
+            Message::assistant().with_text("current source"),
+        ];
+
+        for (include_archived, expected) in [(false, vec![3]), (true, vec![0, 3])] {
+            let (summary, usage, inputs) = summarize_conversation(
+                &provider,
+                &provider.config,
+                "test-session-id",
+                &messages,
+                include_archived,
+            )
+            .await
+            .unwrap();
+            assert_eq!(inputs, expected);
+            assert_eq!(summary.as_concat_text(), "summary");
+            assert_eq!(usage.model, "mock-model");
+            let system = provider.captured_system.lock().unwrap().clone().unwrap();
+            assert_eq!(system.contains("archived source"), include_archived);
+            assert!(system.contains("current source"));
+            assert!(!system.contains("stale turn context"));
+            assert!(!system.contains("audience-hidden source"));
+        }
+    }
+
+    #[tokio::test]
+    async fn selected_history_retry_maps_only_successful_original_inputs() {
+        let provider = MockProvider::new(Message::assistant().with_text("summary"), 1000)
+            .with_max_tool_responses(1);
+        let archived_response = |id, text| {
+            Message::user()
+                .with_tool_response(
+                    id,
+                    Ok(rmcp::model::CallToolResult::success(vec![
+                        ContentBlock::text(text),
+                    ])),
+                )
+                .with_metadata(MessageMetadata::user_only())
+        };
+        let messages = [
+            Message::user()
+                .with_text("excluded turn context")
+                .with_metadata(MessageMetadata::agent_only().with_turn_context()),
+            Message::user().with_text("start"),
+            archived_response("first", "first-result"),
+            Message::assistant().with_content(MessageContent::Text(
+                TextContent::new("excluded audience")
+                    .with_annotations(Annotations::default().with_audience(vec![Role::User])),
+            )),
+            archived_response("second", "second-result"),
+            Message::assistant().with_text("end"),
+        ];
+        let (_, _, inputs) = summarize_conversation(
+            &provider,
+            &provider.config,
+            "test-session-id",
+            &messages,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(inputs, [1, 4, 5]);
+        let attempts = provider.system_history.lock().unwrap();
+        assert_eq!(attempts.len(), 2);
+        assert!(attempts[0].contains("first-result"));
+        assert!(!attempts[1].contains("first-result"));
+        assert!(attempts[1].contains("second-result"));
+        assert!(!attempts[1].contains("excluded turn context"));
+        assert!(!attempts[1].contains("excluded audience"));
+    }
+
+    #[tokio::test]
     async fn tool_pair_summary_projects_nested_audiences_before_provider_input() {
         let provider = MockProvider::new(Message::assistant().with_text("summary"), 1000);
         let conversation =
@@ -1189,6 +1367,21 @@ mod tests {
         assert!(summary.id.is_some());
         assert_eq!(summary.role, Role::User);
         assert_eq!(summary.created, selected[2].created);
+
+        let (summary, usage) = summarize_projected_tool_pair(
+            &provider,
+            &provider.config,
+            "test-session-id",
+            &projected,
+        )
+        .await
+        .unwrap();
+        assert_eq!(usage.model, "mock-model");
+        assert_eq!(usage.usage, Usage::default());
+        assert_eq!(summary.role, Role::User);
+        assert_eq!(summary.created, selected[2].created);
+        assert!(summary.is_compaction_summary());
+        assert!(summary.id.is_some());
     }
 
     #[tokio::test]

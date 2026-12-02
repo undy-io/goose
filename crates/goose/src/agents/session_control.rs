@@ -9,13 +9,15 @@ use tokio_util::sync::CancellationToken;
 pub(crate) enum PausedMutationKind {
     Edit,
     Compact,
+    Recalculate,
 }
 
 impl PausedMutationKind {
-    fn description(self) -> &'static str {
+    pub(super) fn description(self) -> &'static str {
         match self {
             Self::Edit => "context edit",
             Self::Compact => "context compaction",
+            Self::Recalculate => "summary recalculation",
         }
     }
 
@@ -23,6 +25,7 @@ impl PausedMutationKind {
         match self {
             Self::Edit => "context edits require an acknowledged pause",
             Self::Compact => "context compaction requires an acknowledged pause",
+            Self::Recalculate => "summary recalculation requires an acknowledged pause",
         }
     }
 }

@@ -896,6 +896,48 @@ one transaction. Confirmed rollback preserves healthy pause and the billable
 record; unknown publication settlement or abandoned ownership retains incomplete
 settlement until process replacement. This internal service adds no ACP method.
 
+The internal Rust service `recalculate_stored_summary` replaces one recognized
+stored summary using explicitly selected occurrence references in caller order.
+It shares paused admission and settlement with whole-context compaction; status
+reports `summary recalculation in progress`. Only the target is rewritten; other
+selected sources remain unchanged, and the agent remains paused. Archived sources
+are eligible, while turn-context and content-audience exclusions still apply.
+Initially empty projected conversation selections refuse before inference;
+if native retries remove every source, recalculation refuses after recording the
+completed call's billable usage, preserving the previous summary and healthy pause.
+Whole-context empty compaction and native retry filtering are unchanged.
+The target may itself be selected, yielding a mutable self-reference in lineage.
+The receipt lists only inputs used by
+the successful summarization attempt, including after native retry filtering.
+
+Valid stored lineage determines the algorithm; exact native continuation text
+identifies legacy conversation summaries. An explicit `SummaryAlgorithm` resolves
+otherwise unknown marked summaries, but cannot override known evidence or make
+an ordinary message eligible. Tool-pair recalculation requires two whole messages
+covering the same nonempty projected request/response ID set, including parallel
+siblings. Audience-filtered empty responses remain valid.
+
+Recalculation supports nonempty text summaries, preserving an exact terminal
+native continuation when present. Unsigned thinking is ignored in stored targets;
+signed/redacted thinking and other non-text target content refuse. Generated
+thinking, including signed or redacted blocks, is excluded from the replacement.
+Generated output still requires exactly one nonblank Text block and no other
+content kinds besides thinking.
+Eligibility is retained from the raw native response before structured rendering;
+refusal follows billable usage recording.
+Ambiguous continuation layouts also refuse. Pending tool/delegate records remain
+intact, so recalculation does not use whole-compaction's pending-work gates.
+The target retains its occurrence reference, native identity, order, timestamps,
+visibility, summary marker and unknown metadata. Only content, lineage's known
+fields, and session retained-context usage/activity change. Recorded input
+references remain mutable occurrence references rather than frozen source copies.
+The billable call is recorded before output-shape validation and publication;
+an unusable generated result or confirmed rollback retains healthy pause and its
+billable record. This service also adds no ACP method.
+Retained-context usage is a message-only estimate, excluding system prompt and
+tool schemas. Tool-pair billing uses provider counters, which may be absent;
+native recording then contributes zero for those missing counters.
+
 :::info
 This command is automatically invoked by ACP-compatible clients and is not typically run directly by users. The client manages the lifecycle of the `goose acp` process. See [Set up goose in Zed](/docs/guides/zed) for an editor setup example, or [Build an app with goose](/docs/gdk/acp) to create your own client.
 :::

@@ -232,6 +232,15 @@ pub(super) async fn apply_compaction(
         }
         next_order += 1;
     }
+    update_compaction_usage(conn, session_id, prepared_usage).await?;
+    Ok(committed_summary.unwrap())
+}
+
+pub(super) async fn update_compaction_usage(
+    conn: &mut sqlx::SqliteConnection,
+    session_id: &str,
+    prepared_usage: Option<Usage>,
+) -> anyhow::Result<()> {
     if let Some(usage) = prepared_usage {
         sqlx::query("UPDATE sessions SET total_tokens = ?, input_tokens = ?, output_tokens = ?, cache_read_tokens = ?, cache_write_tokens = ?, updated_at = datetime('now') WHERE id = ?")
             .bind(usage.total_tokens).bind(usage.input_tokens).bind(usage.output_tokens)
@@ -243,7 +252,7 @@ pub(super) async fn apply_compaction(
             .execute(&mut *conn)
             .await?;
     }
-    Ok(committed_summary.unwrap())
+    Ok(())
 }
 
 #[cfg(test)]

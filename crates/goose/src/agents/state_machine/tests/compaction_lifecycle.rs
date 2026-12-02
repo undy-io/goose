@@ -799,8 +799,12 @@ async fn a_small_model_compacts_a_large_tool_result_out_of_the_conversation() ->
 mod paused_management_compaction {
     use super::super::dummy_api::ResponseGate;
     use super::*;
-    use crate::agents::{ContextCompactionError, SessionConfig, StateMachineServices};
-    use crate::conversation::message::{MessageMetadata, TOOL_META_EXTERNAL_DISPATCH_KEY};
+    use crate::agents::{
+        ContextCompactionError, SessionConfig, StateMachineServices, SummaryAlgorithm,
+    };
+    use crate::conversation::message::{
+        MessageContent, MessageMetadata, TOOL_META_EXTERNAL_DISPATCH_KEY,
+    };
     use crate::session::{CompactionFailure, SessionType};
     use futures::TryStreamExt;
     use goose_sdk_types::custom_requests::SessionControlPhase;
@@ -814,11 +818,647 @@ mod paused_management_compaction {
         Ok(services)
     }
 
+    async fn marked_target(pipeline: &pipeline::TestPipeline, text: &str) -> Result<String> {
+        pipeline
+            .seed([Message::user()
+                .with_text(text)
+                .with_metadata(MessageMetadata::agent_only().with_compaction_summary())])
+            .await?;
+        Ok(pipeline
+            .session()
+            .await?
+            .stored_message_references
+            .unwrap()
+            .last()
+            .unwrap()
+            .to_string())
+    }
+
     struct Release(ResponseGate);
     impl Drop for Release {
         fn drop(&mut self) {
             self.0.release();
         }
+    }
+
+    #[tokio::test]
+    async fn native_unsigned_thinking_summary_recalculates_without_explicit_type() -> Result<()> {
+        let (pipeline, api) = test_pipeline().await?;
+        pipeline
+            .seed([Message::user().with_text("native summary source")])
+            .await?;
+        let services = paused(&pipeline).await?;
+        api.on(SUMMARIZE_HISTORY)
+            .reasoning("initial unsigned thinking")
+            .reply("native summary");
+        let compacted = services
+            .compact_stored_context(pipeline.session_id.clone())
+            .await?;
+        let original = pipeline
+            .session_manager
+            .read_stored_message(&pipeline.session_id, &compacted.reference)
+            .await?;
+        assert!(original
+            .message
+            .content
+            .iter()
+            .any(|content| matches!(content,
+                MessageContent::Thinking(thinking) if thinking.signature.is_empty()
+            )));
+        let sources = pipeline.session().await?;
+        let generated = r#"{"current_work":"replacement summary"}"#;
+        let rendered = goose_context_management::StructuredSummary::parse(generated)
+            .unwrap()
+            .render()?;
+        api.on(SUMMARIZE_HISTORY)
+            .reasoning("recalculated unsigned thinking")
+            .reply(generated);
+        let receipt = services
+            .recalculate_stored_summary(
+                pipeline.session_id.clone(),
+                compacted.reference.clone(),
+                compacted.input_references.clone(),
+                None,
+            )
+            .await?;
+        assert_eq!(receipt.reference, compacted.reference);
+        assert_eq!(receipt.input_references, compacted.input_references);
+        let replaced = pipeline
+            .session_manager
+            .read_stored_message(&pipeline.session_id, &receipt.reference)
+            .await?;
+        assert_eq!(
+            (
+                replaced.order,
+                &replaced.message.id,
+                replaced.message.created,
+                replaced.message.role
+            ),
+            (
+                original.order,
+                &original.message.id,
+                original.message.created,
+                original.message.role
+            )
+        );
+        assert!(
+            matches!(replaced.message.content.as_slice(), [MessageContent::Text(text)] if text.text == rendered)
+        );
+        assert_eq!(
+            replaced
+                .message
+                .metadata
+                .operation_note("compaction", "lineage")
+                .unwrap()["kind"],
+            "management"
+        );
+        let after = pipeline.session().await?;
+        assert_eq!(
+            after.conversation.as_ref().unwrap().messages()[0],
+            sources.conversation.as_ref().unwrap().messages()[0]
+        );
+        assert_eq!(
+            after.stored_message_references,
+            sources.stored_message_references
+        );
+        assert_eq!(api.call_count(), 2);
+        assert_eq!(
+            after.accumulated_usage.output_tokens,
+            Some(
+                ("initial unsigned thinking".len()
+                    + "native summary".len()
+                    + "recalculated unsigned thinking".len()
+                    + generated.len()) as i64
+            )
+        );
+
+        api.on(SUMMARIZE_HISTORY)
+            .reply("summary of the selected summary");
+        let self_input = services
+            .recalculate_stored_summary(
+                pipeline.session_id.clone(),
+                receipt.reference.clone(),
+                vec![receipt.reference.clone()],
+                None,
+            )
+            .await?;
+        assert_eq!(self_input.reference, receipt.reference);
+        assert_eq!(self_input.input_references, [receipt.reference]);
+        assert!(api.calls()[2].system_contains("replacement summary"));
+        assert_eq!(pipeline.calculator_total(), 0);
+        assert_eq!(
+            services.control_status(&pipeline.session_id)?.phase,
+            SessionControlPhase::Paused
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recalculation_refuses_structured_output_with_a_tool_request_after_billing(
+    ) -> Result<()> {
+        let (pipeline, api) = test_pipeline().await?;
+        pipeline
+            .seed([Message::user().with_text("recalculation source")])
+            .await?;
+        let reference = marked_target(&pipeline, "unchanged summary").await?;
+        let before = pipeline.session().await?;
+        let inputs = vec![before.stored_message_references.as_ref().unwrap()[0].to_string()];
+        let services = paused(&pipeline).await?;
+        let generated = r#"{"current_work":"candidate summary"}"#;
+        let reasoning = "unsigned summary reasoning";
+        let arguments = value(99);
+        api.on(SUMMARIZE_HISTORY)
+            .reasoning(reasoning)
+            .reply(generated)
+            .unadvertised_call(ADD, arguments.clone());
+
+        let error = services
+            .recalculate_stored_summary(
+                pipeline.session_id.clone(),
+                reference,
+                inputs,
+                Some(SummaryAlgorithm::Conversation),
+            )
+            .await
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("one nonempty generated text block"));
+        let after = pipeline.session().await?;
+        assert_eq!(after.conversation, before.conversation);
+        assert_eq!(
+            after.stored_message_references,
+            before.stored_message_references
+        );
+        assert_eq!(after.usage, before.usage);
+        assert_eq!(
+            after.accumulated_usage.output_tokens,
+            Some(
+                (reasoning.len() + generated.len() + ADD.len() + arguments.to_string().len())
+                    as i64
+            )
+        );
+        assert_eq!(api.call_count(), 1);
+        assert_eq!(pipeline.calculator_total(), 0);
+        let status = services.control_status(&pipeline.session_id)?;
+        assert_eq!(status.phase, SessionControlPhase::Paused);
+        assert!(status.detail.is_none());
+        services.control_resume(&pipeline.session_id)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recalculation_refuses_initially_empty_effective_sources_without_inference(
+    ) -> Result<()> {
+        use rmcp::model::{Annotations, Role, TextContent};
+        for case in 0..3 {
+            let (pipeline, api) = test_pipeline().await?;
+            let source = match case {
+                1 => Message::user()
+                    .with_text("turn context only")
+                    .with_metadata(MessageMetadata::agent_only().with_turn_context()),
+                2 => Message::user().with_content(MessageContent::Text(
+                    TextContent::new("user audience only")
+                        .with_annotations(Annotations::default().with_audience(vec![Role::User])),
+                )),
+                _ => Message::user().with_text("unselected source"),
+            };
+            pipeline.seed([source]).await?;
+            let reference = marked_target(&pipeline, "unchanged summary").await?;
+            let before = pipeline.session().await?;
+            let inputs = if case == 0 {
+                vec![]
+            } else {
+                vec![before.stored_message_references.as_ref().unwrap()[0].to_string()]
+            };
+            let services = paused(&pipeline).await?;
+            api.on(SUMMARIZE_HISTORY).reply("must not infer");
+            let error = services
+                .recalculate_stored_summary(
+                    pipeline.session_id.clone(),
+                    reference,
+                    inputs,
+                    Some(SummaryAlgorithm::Conversation),
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                error.downcast_ref(),
+                Some(ContextCompactionError::Sources(_))
+            ));
+            let after = pipeline.session().await?;
+            assert_eq!(after.conversation, before.conversation);
+            assert_eq!(
+                after.stored_message_references,
+                before.stored_message_references
+            );
+            assert_eq!(after.usage, before.usage);
+            assert_eq!(after.accumulated_usage, before.accumulated_usage);
+            assert_eq!(api.call_count(), 0);
+            let status = services.control_status(&pipeline.session_id)?;
+            assert_eq!(status.phase, SessionControlPhase::Paused);
+            assert!(status.detail.is_none());
+            services.control_resume(&pipeline.session_id)?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recalculation_refuses_retry_removing_all_selected_inputs_after_billing() -> Result<()>
+    {
+        let (pipeline, api) = test_pipeline().await?;
+        pipeline
+            .seed(
+                [("first", "first-result"), ("second", "second-result")].map(|(id, text)| {
+                    Message::user()
+                        .with_tool_response(
+                            id,
+                            Ok(CallToolResult::success(vec![ContentBlock::text(text)])),
+                        )
+                        .with_metadata(MessageMetadata::user_only())
+                }),
+            )
+            .await?;
+        let reference = marked_target(&pipeline, "unchanged summary").await?;
+        let before = pipeline.session().await?;
+        let inputs = before.stored_message_references.as_ref().unwrap()[..2]
+            .iter()
+            .map(i64::to_string)
+            .collect();
+        let services = paused(&pipeline).await?;
+        api.on(SUMMARIZE_HISTORY).reply("uninstallable summary");
+        api.on(SUMMARIZE_HISTORY)
+            .context_limit_error("reduce selected tool results")
+            .times(4);
+
+        let error = services
+            .recalculate_stored_summary(
+                pipeline.session_id.clone(),
+                reference,
+                inputs,
+                Some(SummaryAlgorithm::Conversation),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(ContextCompactionError::Sources(_))
+        ));
+        let calls = api.calls();
+        assert_eq!(calls.len(), 5);
+        assert!(calls[0].system_contains("first-result"));
+        assert!(calls[0].system_contains("second-result"));
+        let completed = calls.last().unwrap();
+        assert!(!completed.system_contains("first-result"));
+        assert!(!completed.system_contains("second-result"));
+        let after = pipeline.session().await?;
+        assert_eq!(after.conversation, before.conversation);
+        assert_eq!(
+            after.stored_message_references,
+            before.stored_message_references
+        );
+        assert_eq!(after.usage, before.usage);
+        assert_eq!(
+            after.accumulated_usage.input_tokens,
+            Some(completed.input_tokens())
+        );
+        assert_eq!(
+            after.accumulated_usage.output_tokens,
+            Some("uninstallable summary".len() as i64)
+        );
+        assert_eq!(pipeline.calculator_total(), 0);
+        let status = services.control_status(&pipeline.session_id)?;
+        assert_eq!(status.phase, SessionControlPhase::Paused);
+        assert!(status.detail.is_none());
+        services.control_resume(&pipeline.session_id)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recalculation_uses_ordered_archived_sources_and_successful_retry_inputs() -> Result<()>
+    {
+        let (pipeline, api) = test_pipeline().await?;
+        let archived = MessageMetadata::user_only();
+        let response = |id, text| {
+            Message::user()
+                .with_tool_response(
+                    id,
+                    Ok(CallToolResult::success(vec![ContentBlock::text(text)])),
+                )
+                .with_metadata(archived.clone())
+        };
+        pipeline
+            .seed([
+                Message::user()
+                    .with_text("source start")
+                    .with_metadata(archived.clone()),
+                response("first", "first-result"),
+                Message::user()
+                    .with_text("excluded turn context")
+                    .with_metadata(archived.clone().with_turn_context()),
+                response("second", "second-result"),
+                Message::assistant()
+                    .with_text("source end")
+                    .with_metadata(archived),
+            ])
+            .await?;
+        let reference = marked_target(&pipeline, "original summary").await?;
+        let before = pipeline.session().await?;
+        let refs = before
+            .stored_message_references
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>();
+        let target = pipeline
+            .session_manager
+            .read_stored_message(&pipeline.session_id, &reference)
+            .await?;
+        let services = paused(&pipeline).await?;
+        api.on(SUMMARIZE_HISTORY).reply("recalculated summary");
+        api.on_system("first-result")
+            .context_limit_error("retry source reduction")
+            .times(1);
+        let receipt = services
+            .recalculate_stored_summary(
+                pipeline.session_id.clone(),
+                reference.clone(),
+                vec![
+                    refs[4].clone(),
+                    refs[1].clone(),
+                    refs[2].clone(),
+                    refs[3].clone(),
+                    refs[0].clone(),
+                ],
+                Some(SummaryAlgorithm::Conversation),
+            )
+            .await?;
+        assert_eq!(receipt.reference, reference);
+        assert_eq!(
+            receipt.input_references,
+            [refs[4].clone(), refs[3].clone(), refs[0].clone()]
+        );
+        let calls = api.calls();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].system_contains("first-result"));
+        assert!(!calls[1].system_contains("first-result"));
+        assert!(calls[1].system_contains("second-result"));
+        assert!(!calls[1].system_contains("excluded turn context"));
+        let system = calls[1]
+            .messages()
+            .iter()
+            .find(|message| message["role"] == "system" || message["role"] == "developer")
+            .unwrap()
+            .to_string();
+        assert!(system.find("source end").unwrap() < system.find("second-result").unwrap());
+        assert!(system.find("second-result").unwrap() < system.find("source start").unwrap());
+        let after = pipeline.session().await?;
+        assert_eq!(
+            after.stored_message_references,
+            before.stored_message_references
+        );
+        assert_eq!(
+            &after.conversation.as_ref().unwrap().messages()[..5],
+            &before.conversation.as_ref().unwrap().messages()[..5]
+        );
+        let stored = pipeline
+            .session_manager
+            .read_stored_message(&pipeline.session_id, &reference)
+            .await?;
+        assert_eq!(
+            (stored.order, stored.message.id, stored.message.created),
+            (target.order, target.message.id, target.message.created)
+        );
+        assert_eq!(
+            stored
+                .message
+                .metadata
+                .operation_note("compaction", "lineage")
+                .unwrap()["inputs"],
+            serde_json::json!(receipt.input_references)
+        );
+        assert_eq!(
+            after.usage.total_tokens,
+            Some(
+                crate::context_mgmt::count_context_tokens(
+                    after.conversation.as_ref().unwrap().messages()
+                )
+                .await?
+            )
+        );
+        assert_eq!(
+            after.accumulated_usage.output_tokens,
+            Some("recalculated summary".len() as i64)
+        );
+        assert_eq!(
+            services.control_status(&pipeline.session_id)?.phase,
+            SessionControlPhase::Paused
+        );
+        services.control_resume(&pipeline.session_id)?;
+        api.on("continue recalculated task")
+            .reply("continued recalculated task");
+        services
+            .reply(
+                Message::user().with_text("continue recalculated task"),
+                SessionConfig {
+                    id: pipeline.session_id.clone(),
+                    schedule_id: None,
+                    max_turns: Some(3),
+                },
+                None,
+            )
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert!(api
+            .calls()
+            .last()
+            .unwrap()
+            .input_contains("recalculated summary"));
+        assert_eq!(pipeline.calculator_total(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recalculation_pairs_keep_complete_siblings_with_empty_projected_results() -> Result<()>
+    {
+        use rmcp::model::{Annotations, Role, TextContent};
+        for complete in [true, false] {
+            let (pipeline, api) = test_pipeline().await?;
+            let requests = Message::assistant()
+                .with_tool_request("a", Ok(CallToolRequestParams::new(ADD)))
+                .with_tool_request("b", Ok(CallToolRequestParams::new(ADD)))
+                .with_metadata(MessageMetadata::user_only());
+            let result = || {
+                Ok(CallToolResult::success(vec![ContentBlock::Text(
+                    TextContent::new("hidden-only-result")
+                        .with_annotations(Annotations::default().with_audience(vec![Role::User])),
+                )]))
+            };
+            let mut responses = Message::user().with_tool_response("a", result());
+            if complete {
+                responses = responses.with_tool_response("b", result());
+            }
+            pipeline
+                .seed([
+                    requests,
+                    responses.with_metadata(MessageMetadata::user_only()),
+                ])
+                .await?;
+            let reference = marked_target(&pipeline, "original pair summary").await?;
+            let before = pipeline.session().await?;
+            let inputs = before.stored_message_references.as_ref().unwrap()[..2]
+                .iter()
+                .map(i64::to_string)
+                .collect::<Vec<_>>();
+            let services = paused(&pipeline).await?;
+            api.on_system(SUMMARIZE_TOOL_PAIR)
+                .reasoning("unsigned pair thinking")
+                .reply("recalculated pair");
+            let result = services
+                .recalculate_stored_summary(
+                    pipeline.session_id.clone(),
+                    reference.clone(),
+                    inputs.clone(),
+                    Some(SummaryAlgorithm::ToolPair),
+                )
+                .await;
+            if complete {
+                assert_eq!(result?.input_references, inputs);
+                assert_eq!(api.call_count(), 1);
+                assert!(api.calls()[0].input_contains("tool_response: [non-text content]"));
+                assert!(!api.calls()[0].input_contains("hidden-only-result"));
+                let stored = pipeline
+                    .session_manager
+                    .read_stored_message(&pipeline.session_id, &reference)
+                    .await?;
+                assert_eq!(stored.message.as_concat_text(), "recalculated pair");
+                assert!(matches!(
+                    stored.message.content.as_slice(),
+                    [MessageContent::Text(_)]
+                ));
+                assert_eq!(
+                    pipeline.session().await?.accumulated_usage.output_tokens,
+                    Some(("unsigned pair thinking".len() + "recalculated pair".len()) as i64)
+                );
+                assert_eq!(
+                    stored
+                        .message
+                        .metadata
+                        .operation_note("compaction", "lineage")
+                        .unwrap()["kind"],
+                    "toolPair"
+                );
+                assert_eq!(
+                    &pipeline.session().await?.conversation.unwrap().messages()[..2],
+                    &before.conversation.unwrap().messages()[..2]
+                );
+            } else {
+                assert!(matches!(
+                    result.unwrap_err().downcast_ref(),
+                    Some(ContextCompactionError::Sources(_))
+                ));
+                assert_eq!(api.call_count(), 0);
+            }
+            assert_eq!(pipeline.calculator_total(), 0);
+            services.control_resume(&pipeline.session_id)?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recalculation_bills_completed_invalid_output_and_rolled_back_publication() -> Result<()>
+    {
+        for (invalid_output, algorithm) in [
+            (true, SummaryAlgorithm::Conversation),
+            (false, SummaryAlgorithm::Conversation),
+            (true, SummaryAlgorithm::ToolPair),
+        ] {
+            let (pipeline, api) = test_pipeline().await?;
+            let (sources, prompt) = match algorithm {
+                SummaryAlgorithm::Conversation => (
+                    vec![Message::user().with_text("recalculation source")],
+                    SUMMARIZE_HISTORY,
+                ),
+                SummaryAlgorithm::ToolPair => (
+                    vec![
+                        Message::assistant()
+                            .with_tool_request("pair", Ok(CallToolRequestParams::new(ADD))),
+                        Message::user().with_tool_response(
+                            "pair",
+                            Ok(CallToolResult::success(vec![ContentBlock::text("result")])),
+                        ),
+                    ],
+                    SUMMARIZE_TOOL_PAIR,
+                ),
+            };
+            let source_count = sources.len();
+            for source in sources {
+                pipeline.seed([source]).await?;
+            }
+            let reference = marked_target(&pipeline, "unchanged summary").await?;
+            let before = pipeline.session().await?;
+            let inputs = before.stored_message_references.as_ref().unwrap()[..source_count]
+                .iter()
+                .map(i64::to_string)
+                .collect();
+            let services = paused(&pipeline).await?;
+            let response = match algorithm {
+                SummaryAlgorithm::Conversation => api.on(prompt),
+                SummaryAlgorithm::ToolPair => api.on_system(prompt),
+            };
+            if invalid_output {
+                response.unadvertised_call("unsupported-summary-tool", serde_json::json!({}));
+            } else {
+                let pool = pipeline.session_manager.storage().pool().await?;
+                sqlx::query("CREATE TRIGGER refuse_recalculation BEFORE UPDATE OF content_json ON messages BEGIN SELECT RAISE(ABORT, 'recalculation publication refused'); END").execute(pool).await?;
+                response.reply("candidate summary");
+            }
+            let error = services
+                .recalculate_stored_summary(
+                    pipeline.session_id.clone(),
+                    reference,
+                    inputs,
+                    Some(algorithm),
+                )
+                .await
+                .unwrap_err();
+            if invalid_output {
+                assert!(error
+                    .to_string()
+                    .contains("one nonempty generated text block"));
+            } else {
+                assert!(matches!(
+                    error.downcast_ref(),
+                    Some(CompactionFailure::NotCommitted(_))
+                ));
+            }
+            let after = pipeline.session().await?;
+            assert_eq!(after.conversation, before.conversation);
+            assert_eq!(
+                after.stored_message_references,
+                before.stored_message_references
+            );
+            assert_eq!(after.usage, before.usage);
+            assert_eq!(
+                after.accumulated_usage.output_tokens,
+                Some(
+                    (if invalid_output {
+                        "unsupported-summary-tool".len() + "{}".len()
+                    } else {
+                        "candidate summary".len()
+                    }) as i64
+                )
+            );
+            assert_eq!(api.call_count(), 1);
+            let status = services.control_status(&pipeline.session_id)?;
+            assert_eq!(status.phase, SessionControlPhase::Paused);
+            assert!(status.detail.is_none());
+            services.control_resume(&pipeline.session_id)?;
+            assert_eq!(pipeline.calculator_total(), 0);
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -1047,6 +1687,20 @@ mod paused_management_compaction {
             error.downcast_ref(),
             Some(ContextCompactionError::ProviderContext)
         ));
+        let reference = marked_target(&pipeline, "provider-owned summary").await?;
+        let error = services
+            .recalculate_stored_summary(
+                pipeline.session_id.clone(),
+                reference,
+                vec![],
+                Some(SummaryAlgorithm::Conversation),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(ContextCompactionError::ProviderContext)
+        ));
         assert_eq!(api.call_count(), 0);
         services.control_resume(&pipeline.session_id)?;
         Ok(())
@@ -1054,22 +1708,58 @@ mod paused_management_compaction {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn admitted_management_compaction_finishes_after_observer_loss() -> Result<()> {
+        observer_loss(false).await?;
+        observer_loss(true).await
+    }
+
+    async fn observer_loss(recalculating: bool) -> Result<()> {
         let (pipeline, api) = test_pipeline().await?;
         pipeline
             .seed([Message::user().with_text("observer task")])
             .await?;
+        let target = if recalculating {
+            Some(marked_target(&pipeline, "original summary").await?)
+        } else {
+            None
+        };
+        let inputs =
+            vec![pipeline.session().await?.stored_message_references.unwrap()[0].to_string()];
         let services = paused(&pipeline).await?;
         let gate = api.on(SUMMARIZE_HISTORY).hold_reply("observer summary");
         let _release = Release(gate.clone());
         let observer = tokio::spawn({
             let services = services.clone();
             let id = pipeline.session_id.clone();
-            async move { services.compact_stored_context(id).await }
+            async move {
+                if let Some(reference) = target {
+                    services
+                        .recalculate_stored_summary(
+                            id,
+                            reference,
+                            inputs,
+                            Some(SummaryAlgorithm::Conversation),
+                        )
+                        .await
+                } else {
+                    services.compact_stored_context(id).await
+                }
+            }
         });
         tokio::time::timeout(Duration::from_secs(15), gate.entered()).await?;
         assert_eq!(
             services.control_status(&pipeline.session_id)?.phase,
             SessionControlPhase::Pausing
+        );
+        assert_eq!(
+            services
+                .control_status(&pipeline.session_id)?
+                .detail
+                .as_deref(),
+            Some(if recalculating {
+                "summary recalculation in progress"
+            } else {
+                "context compaction in progress"
+            })
         );
         assert!(services.control_resume(&pipeline.session_id).is_err());
         observer.abort();
@@ -1101,7 +1791,17 @@ mod paused_management_compaction {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn native_cancellation_settles_after_admitted_management_compaction() -> Result<()> {
+        cancellation_settlement(false).await?;
+        cancellation_settlement(true).await
+    }
+
+    async fn cancellation_settlement(recalculating: bool) -> Result<()> {
         let (pipeline, api) = test_pipeline().await?;
+        let target = if recalculating {
+            Some(marked_target(&pipeline, "original summary").await?)
+        } else {
+            None
+        };
         let services = pipeline.services().await.clone();
         let ordinary = api
             .on("cancelled original task")
@@ -1146,10 +1846,32 @@ mod paused_management_compaction {
             Ok::<_, anyhow::Error>(())
         })
         .await??;
+        let inputs = pipeline
+            .session()
+            .await?
+            .stored_message_references
+            .unwrap()
+            .into_iter()
+            .map(|id| id.to_string())
+            .filter(|reference| Some(reference) != target.as_ref())
+            .collect();
         let compact = tokio::spawn({
             let services = services.clone();
             let id = pipeline.session_id.clone();
-            async move { services.compact_stored_context(id).await }
+            async move {
+                if let Some(reference) = target {
+                    services
+                        .recalculate_stored_summary(
+                            id,
+                            reference,
+                            inputs,
+                            Some(SummaryAlgorithm::Conversation),
+                        )
+                        .await
+                } else {
+                    services.compact_stored_context(id).await
+                }
+            }
         });
         tokio::time::timeout(Duration::from_secs(15), summary.entered()).await?;
 
@@ -1288,10 +2010,20 @@ mod paused_management_compaction {
     #[tokio::test]
     async fn management_unknown_publication_preserves_history_and_latches_incomplete() -> Result<()>
     {
+        unknown_publication(false).await?;
+        unknown_publication(true).await
+    }
+
+    async fn unknown_publication(recalculating: bool) -> Result<()> {
         let (pipeline, api) = test_pipeline().await?;
         pipeline
             .seed([Message::user().with_text("commit failure task")])
             .await?;
+        let target = if recalculating {
+            Some(marked_target(&pipeline, "unchanged summary").await?)
+        } else {
+            None
+        };
         pipeline
             .session_manager
             .update(&pipeline.session_id)
@@ -1305,10 +2037,21 @@ mod paused_management_compaction {
         sqlx::query("CREATE TRIGGER fail_compaction_commit AFTER UPDATE OF total_tokens ON sessions WHEN NEW.total_tokens IS NOT OLD.total_tokens BEGIN INSERT INTO compaction_commit_failure VALUES ('absent'); END").execute(pool).await?;
         api.on(SUMMARIZE_HISTORY).reply("uncommitted summary");
 
-        let error = services
-            .compact_stored_context(pipeline.session_id.clone())
-            .await
-            .unwrap_err();
+        let result = if let Some(reference) = target {
+            services
+                .recalculate_stored_summary(
+                    pipeline.session_id.clone(),
+                    reference,
+                    vec![before.stored_message_references.as_ref().unwrap()[0].to_string()],
+                    Some(SummaryAlgorithm::Conversation),
+                )
+                .await
+        } else {
+            services
+                .compact_stored_context(pipeline.session_id.clone())
+                .await
+        };
+        let error = result.unwrap_err();
 
         assert!(matches!(
             error.downcast_ref(),
@@ -1325,10 +2068,17 @@ mod paused_management_compaction {
             after.accumulated_usage.output_tokens,
             Some("uncommitted summary".chars().count() as i64)
         );
-        assert!(services
-            .control_status(&pipeline.session_id)?
-            .detail
-            .is_some());
+        assert_eq!(
+            services
+                .control_status(&pipeline.session_id)?
+                .detail
+                .as_deref(),
+            Some(if recalculating {
+                "summary recalculation settlement incomplete"
+            } else {
+                "context compaction settlement incomplete"
+            })
+        );
         assert!(services.control_resume(&pipeline.session_id).is_err());
         assert_eq!(api.call_count(), 1);
         Ok(())

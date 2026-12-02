@@ -59,7 +59,7 @@ pub enum StoredContextError {
     MessageNotFound,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct StoredMessage {
     pub reference: String,
     pub order: i64,
@@ -79,13 +79,13 @@ pub struct StoredInstructions {
 }
 
 #[derive(sqlx::FromRow)]
-struct StoredMessageRow {
-    id: i64,
+pub(super) struct StoredMessageRow {
+    pub(super) id: i64,
     message_order: i64,
-    role: String,
+    pub(super) role: String,
     content_json: String,
     created_timestamp: i64,
-    metadata_json: Option<String>,
+    pub(super) metadata_json: Option<String>,
     message_id: Option<String>,
 }
 
@@ -109,7 +109,7 @@ impl StoredMessageRow {
         Ok(Some(message))
     }
 
-    fn into_stored(self) -> Result<StoredMessage> {
+    pub(super) fn into_stored(self) -> Result<StoredMessage> {
         let reference = self.id.to_string();
         let order = self.message_order;
         let message = self
