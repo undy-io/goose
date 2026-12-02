@@ -7,7 +7,7 @@ use tokio::sync::mpsc;
 
 use super::active_run::ActiveRunRegistry;
 use super::extension_manager::ClientContext;
-use super::session_control::SessionControl;
+use super::session_control::{SessionControl, SESSION_RELEASED};
 use super::tool_confirmation_coordinator::ToolConfirmationCoordinator;
 use crate::conversation::message::Message;
 use crate::session::SessionNameUpdate;
@@ -219,6 +219,39 @@ impl SessionRuntime {
             .cloned()
     }
 
+    pub(crate) fn with_mapped_control<T>(
+        &self,
+        session_id: &str,
+        action: impl FnOnce(&Arc<SessionControl>) -> T,
+    ) -> Option<T> {
+        let _resident = self.resident.lock().expect("session runtime poisoned");
+        let controls = self.controls.lock().expect("session runtime poisoned");
+        controls.get(session_id).map(action)
+    }
+
+    pub(crate) fn with_control_or_insert<T>(
+        &self,
+        session_id: &str,
+        action: impl FnOnce(&Arc<SessionControl>) -> T,
+    ) -> T {
+        let _resident = self.resident.lock().expect("session runtime poisoned");
+        let mut controls = self.controls.lock().expect("session runtime poisoned");
+        action(controls.entry(session_id.into()).or_default())
+    }
+
+    pub(crate) fn with_attached_control<T>(
+        &self,
+        session_id: &str,
+        connection: u64,
+        action: impl FnOnce(&Arc<SessionControl>) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        self.with_mapped_control(session_id, |control| {
+            anyhow::ensure!(self.is_attached(session_id, connection), SESSION_RELEASED);
+            action(control)
+        })
+        .unwrap_or_else(|| Err(anyhow::anyhow!(SESSION_RELEASED)))
+    }
+
     pub(crate) fn with_owned_control<T>(
         &self,
         session_id: &str,
@@ -293,5 +326,84 @@ impl Drop for LifetimeGuard<'_> {
         {
             lifetimes.remove(&self.session_id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agents::session_control::OrdinaryPromptPaused;
+    use crate::agents::GoosePlatform;
+    use crate::config::GooseMode;
+    use crate::session::{SessionManager, SessionType};
+    use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn attached_admission_refuses_lost_ownership_without_creating_state() {
+        let runtime = SessionRuntime::new(1);
+        for connection in [1, 2] {
+            runtime.attach(
+                "attached",
+                connection,
+                Attachment {
+                    client: ClientContext::new(&GoosePlatform::GooseCli, None),
+                    session_names: None,
+                },
+            );
+        }
+        let control = runtime.control("attached").unwrap();
+        runtime.detach("attached", 1);
+        assert!(runtime.is_attached("attached", 2));
+        let admit = |connection| {
+            runtime.with_attached_control("attached", connection, |current| {
+                current.try_admit_prompt(&CancellationToken::new())
+            })
+        };
+        assert_eq!(admit(1).err().unwrap().to_string(), SESSION_RELEASED);
+        assert!(!control.is_busy());
+        admit(2).unwrap().unwrap().complete();
+        assert!(Arc::ptr_eq(&runtime.control("attached").unwrap(), &control));
+
+        runtime.forget("attached");
+        assert_eq!(admit(2).err().unwrap().to_string(), SESSION_RELEASED);
+        assert!(runtime.control("attached").is_none());
+        assert!(!runtime.is_open("attached"));
+    }
+
+    #[tokio::test]
+    async fn prompt_acquisition_preserves_control_installed_after_validation() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = SessionManager::new(root.path().to_owned());
+        let session = manager
+            .create_session(
+                root.path().to_owned(),
+                "validated".into(),
+                SessionType::User,
+                GooseMode::Auto,
+            )
+            .await
+            .unwrap();
+        let runtime = SessionRuntime::new(1);
+        assert!(runtime.with_mapped_control(&session.id, |_| ()).is_none());
+        let session = manager.get_session(&session.id, false).await.unwrap();
+        let control = runtime.ensure_control(&session.id);
+        control.request_pause(|| false).unwrap();
+        let acquire = || {
+            runtime.with_control_or_insert(&session.id, |current| {
+                assert!(Arc::ptr_eq(current, &control));
+                current.try_admit_prompt(&CancellationToken::new())
+            })
+        };
+        assert!(acquire().err().unwrap().is::<OrdinaryPromptPaused>());
+        control.mark_incomplete("earlier failure");
+        assert!(acquire()
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("earlier failure"));
+        assert!(Arc::ptr_eq(
+            &runtime.control(&session.id).unwrap(),
+            &control
+        ));
     }
 }

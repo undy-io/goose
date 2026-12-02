@@ -717,14 +717,36 @@ Pause finishes the admitted native step, its effects and hooks, and its
 foreground delegate group before blocking another step. Pending approval/form
 responses remain accepted, but their waits delay acknowledgement. New steers
 are rejected while pause is requested; accepted steers keep their native run
-lifetime. One normal prompt can wait unsaved before submission hooks. Resume
-releases it once; cancelling it saves no prompt. Idle resume starts no model
-request. Cancellation remains available, and finalization must settle before
-pause can be acknowledged again.
+lifetime. New ordinary prompts refuse while management pause is requested,
+including during context editing, compaction or recalculation. ACP returns Invalid
+Request; explicitly resubmit after resume. Resume releases existing execution,
+not rejected input, and idle resume starts no model request. The compatibility
+`heldInput` field is always `false`. Decisions and internal execution waits retain
+their native behavior. Cancellation remains available, and finalization must
+settle before pause can be acknowledged again.
+
+Initial pause or health refusal occurs before opening the session or registering
+and publishing a run. It neither sets nor clears an activity indicator. A pause
+requested during admitted ACP preparation can instead cause a later refusal at
+native input admission: that request clears its own registered/published run
+without saving input or running submission hooks. Duplicate-run and Live
+refusals preserve the incumbent run. Other operational errors retain their native
+classification.
+Cancellation before run publication also emits no clearing indicator. If an
+attached session loses this connection's attachment or runtime control before
+admission, the request returns `session released; retry the operation` without
+creating replacement control state.
+
+Native ordinary input validates stored session metadata on first use before
+creating runtime control state; a missing session returns the storage diagnostic.
+Scheduler, gateway and CLI callers receive the same native pause refusal. Existing
+automatic/manual compaction and non-prompt waiting admission are unchanged.
 
 A child task panic, missing terminal outcome or abandoned admitted work leaves
-an incomplete-settlement diagnostic. Triggers include a dropped prompt or steer
-hook, abrupt conversational transport loss, and close/release during execution.
+an incomplete-settlement diagnostic. Preparation is admitted before session
+opening and lifetime waits, so dropping it can latch this condition even before
+input is saved. Other triggers include a dropped prompt or steer hook, abrupt
+conversational transport loss, and close/release during execution.
 Such a session refuses all ordinary execution, pause acknowledgement and resume
 until the process is replaced. A returned parent error can also cause this refusal
 if it abandons a still-running foreground delegate. Cancellation while merely

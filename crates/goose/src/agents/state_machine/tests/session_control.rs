@@ -5,6 +5,7 @@ use anyhow::Result;
 use futures::TryStreamExt;
 use goose_sdk_types::custom_requests::SessionControlPhase;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 
 use super::calculator_extension::{value, ADD};
 use super::hooks_lifecycle::{HookTestEnv, RECORD_AND_ALLOW_SCRIPT};
@@ -27,8 +28,8 @@ fn start_reply(
     session_id: String,
     text: &'static str,
     cancel: CancellationToken,
-) -> tokio::task::JoinHandle<Result<Vec<crate::agents::AgentEvent>>> {
-    tokio::spawn(async move {
+) -> AbortOnDropHandle<Result<Vec<crate::agents::AgentEvent>>> {
+    AbortOnDropHandle::new(tokio::spawn(async move {
         services
             .reply(
                 Message::user().with_text(text),
@@ -42,78 +43,204 @@ fn start_reply(
             .await?
             .try_collect()
             .await
-    })
+    }))
 }
 
 #[tokio::test]
-async fn paused_input_is_unsaved_until_resume_and_cancel_discards_it() -> Result<()> {
-    for cancelled in [false, true] {
+async fn paused_input_refuses_without_effects_and_requires_explicit_resubmission() -> Result<()> {
+    use crate::agents::tool_confirmation_coordinator::ConfirmationAnswer;
+    use crate::permission::Permission;
+
+    let hooks = HookTestEnv::new("UserPromptSubmit", RECORD_AND_ALLOW_SCRIPT);
+    let (pipeline, api) = test_pipeline().await?;
+    let pipeline = pipeline.with_hook_manager(hooks.hook_manager());
+    let id = &pipeline.session_id;
+    pipeline
+        .session_manager
+        .add_message(id, &Message::user().with_text("retained history"))
+        .await?;
+    pipeline
+        .session_manager
+        .update(id)
+        .system_prompt_override(Some("retained override".into()))
+        .system_prompt_extras([("retained extra".into(), "instruction".into())].into())
+        .apply()
+        .await?;
+    let services = pipeline.services().await.clone();
+    let confirmations = services.runtime.confirmations.session(id);
+    confirmations.register_request("retained".into());
+    let answer = ConfirmationAnswer::StateMachine(Permission::AllowOnce);
+    confirmations.record_answer("retained", answer.clone())?;
+    let control = services.runtime.ensure_control(id);
+    control.request_pause(|| false)?;
+    let before = pipeline.session().await?;
+    api.on("paused input").reply("resubmitted once");
+
+    let rejected = start_reply(
+        services.clone(),
+        id.clone(),
+        "paused input",
+        CancellationToken::new(),
+    );
+    let error = tokio::time::timeout(Duration::from_secs(10), rejected)
+        .await??
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Session is paused for management; retry when normal execution is resumed."
+    );
+    let after = pipeline.session().await?;
+    assert_eq!(after.conversation, before.conversation);
+    assert_eq!(
+        after.stored_message_references,
+        before.stored_message_references
+    );
+    assert_eq!(after.system_prompt_override, before.system_prompt_override);
+    assert_eq!(after.system_prompt_extras, before.system_prompt_extras);
+    assert_eq!(confirmations.answer("retained"), Some(answer));
+    assert!(hooks.payloads().is_empty());
+    assert_eq!(api.call_count(), 0);
+    let status = control.snapshot(id, None);
+    assert_eq!(status.phase, SessionControlPhase::Paused);
+    assert!(!status.held_input);
+    assert!(status.detail.is_none());
+    assert!(services
+        .steer(id, Message::user().with_text("rejected steer"))
+        .await
+        .is_err());
+
+    control.resume()?;
+    assert_eq!(api.call_count(), 0);
+    let reply = start_reply(
+        services,
+        id.clone(),
+        "paused input",
+        CancellationToken::new(),
+    );
+    tokio::time::timeout(Duration::from_secs(10), reply).await???;
+    let messages = pipeline.session().await?.conversation.unwrap();
+    assert_eq!(
+        messages
+            .messages()
+            .iter()
+            .filter(|message| message.as_concat_text() == "paused input")
+            .count(),
+        1
+    );
+    assert_eq!(
+        messages.last().unwrap().as_concat_text(),
+        "resubmitted once"
+    );
+    assert_eq!(hooks.payloads().len(), 1);
+    assert_eq!(api.call_count(), 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn duplicate_native_reply_does_not_poison_the_original_turn() -> Result<()> {
+    let (pipeline, api) = test_pipeline().await?;
+    let services = pipeline.services().await.clone();
+    let control = services.runtime.ensure_control(&pipeline.session_id);
+    let response = api.on("original input").hold_reply("original completed");
+    struct Release(super::dummy_api::ResponseGate);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+    let _release = Release(response.clone());
+    let cancel = CancellationToken::new();
+    let _cancel_on_drop = cancel.clone().drop_guard();
+    let original = start_reply(
+        services.clone(),
+        pipeline.session_id.clone(),
+        "original input",
+        cancel,
+    );
+    tokio::time::timeout(Duration::from_secs(10), response.entered()).await?;
+    let duplicate = start_reply(
+        services,
+        pipeline.session_id.clone(),
+        "duplicate input",
+        CancellationToken::new(),
+    );
+    let error = tokio::time::timeout(Duration::from_secs(10), duplicate)
+        .await??
+        .unwrap_err();
+    assert_eq!(error.to_string(), "session already has an active turn");
+    assert!(control
+        .snapshot(&pipeline.session_id, None)
+        .detail
+        .is_none());
+    response.release();
+    tokio::time::timeout(Duration::from_secs(10), original).await???;
+    let messages = pipeline.session().await?.conversation.unwrap();
+    assert!(!messages
+        .messages()
+        .iter()
+        .any(|message| message.as_concat_text() == "duplicate input"));
+    assert_eq!(
+        messages.last().unwrap().as_concat_text(),
+        "original completed"
+    );
+    assert_eq!(api.call_count(), 1);
+    control.request_pause(|| false)?;
+    assert_eq!(
+        control.snapshot(&pipeline.session_id, None).phase,
+        SessionControlPhase::Paused
+    );
+    control.resume()?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancellation_settles_admitted_preparation_but_abandonment_is_incomplete() -> Result<()> {
+    for abandoned in [false, true] {
         let hooks = HookTestEnv::new("UserPromptSubmit", RECORD_AND_ALLOW_SCRIPT);
         let (pipeline, api) = test_pipeline().await?;
         let pipeline = pipeline.with_hook_manager(hooks.hook_manager());
         let services = pipeline.services().await.clone();
         let control = services.runtime.ensure_control(&pipeline.session_id);
-        control.request_pause(|| false)?;
-        api.on("held input").reply("resumed once");
+        let lifetime = services.runtime.lock_lifetime(&pipeline.session_id).await;
         let cancel = CancellationToken::new();
+        let _cancel_on_drop = cancel.clone().drop_guard();
         let reply = start_reply(
             services.clone(),
             pipeline.session_id.clone(),
-            "held input",
+            "unprepared input",
             cancel.clone(),
         );
-
-        observed(|| control.snapshot(&pipeline.session_id, None).held_input).await;
+        observed(|| control.is_busy()).await;
+        control.request_pause(|| false)?;
         assert_eq!(
             control.snapshot(&pipeline.session_id, None).phase,
-            SessionControlPhase::Paused
+            SessionControlPhase::Pausing
         );
-        assert_eq!(api.call_count(), 0);
+        if abandoned {
+            reply.abort();
+            assert!(reply.await.unwrap_err().is_cancelled());
+            drop(lifetime);
+        } else {
+            cancel.cancel();
+            drop(lifetime);
+            assert!(tokio::time::timeout(Duration::from_secs(10), reply)
+                .await???
+                .is_empty());
+        }
         assert!(pipeline.session().await?.conversation.unwrap().is_empty());
         assert!(hooks.payloads().is_empty());
-        assert!(services
-            .steer(
-                &pipeline.session_id,
-                Message::user().with_text("rejected steer")
-            )
-            .await
-            .is_err());
-        assert!(hooks.payloads().is_empty());
-
-        if cancelled {
-            cancel.cancel();
-        } else {
-            control.resume()?;
-        }
-        tokio::time::timeout(Duration::from_secs(10), reply).await???;
-        let session = pipeline.session().await?;
-        let messages = session.conversation.unwrap();
-        if cancelled {
-            assert!(messages.is_empty());
-            assert!(hooks.payloads().is_empty());
-            assert_eq!(api.call_count(), 0);
-            assert_eq!(
-                control.snapshot(&pipeline.session_id, None).phase,
+        assert_eq!(api.call_count(), 0);
+        let status = control.snapshot(&pipeline.session_id, None);
+        assert_eq!(status.detail.is_some(), abandoned);
+        assert_eq!(
+            status.phase,
+            if abandoned {
+                SessionControlPhase::Pausing
+            } else {
                 SessionControlPhase::Paused
-            );
-        } else {
-            assert_eq!(
-                messages
-                    .messages()
-                    .iter()
-                    .filter(|message| message.as_concat_text() == "held input")
-                    .count(),
-                1
-            );
-            assert!(messages
-                .messages()
-                .iter()
-                .any(|message| message.as_concat_text() == "resumed once"));
-            assert_eq!(hooks.payloads().len(), 1);
-            assert_eq!(api.call_count(), 1);
-        }
-        control.resume()?;
-        assert_eq!(api.call_count(), usize::from(!cancelled));
+            }
+        );
+        assert_eq!(control.resume().is_err(), abandoned);
     }
     Ok(())
 }

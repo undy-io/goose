@@ -5,6 +5,12 @@ use goose_sdk_types::custom_requests::{SessionControlPhase, SessionControlRespon
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+pub(crate) const SESSION_RELEASED: &str = "session released; retry the operation";
+
+#[derive(Debug, thiserror::Error)]
+#[error("Session is paused for management; retry when normal execution is resumed.")]
+pub(crate) struct OrdinaryPromptPaused;
+
 #[derive(Clone, Copy)]
 pub(crate) enum PausedMutationKind {
     Edit,
@@ -34,7 +40,6 @@ impl PausedMutationKind {
 struct State {
     retired: bool,
     pause_requested: bool,
-    held_input: bool,
     executing: bool,
     boundary: bool,
     admitted: usize,
@@ -45,7 +50,6 @@ struct State {
 impl State {
     fn is_busy(&self) -> bool {
         self.pause_requested
-            || self.held_input
             || self.executing
             || self.admitted != 0
             || self.mutation.is_some()
@@ -90,7 +94,7 @@ impl SessionControl {
             session_id: session_id.into(),
             phase,
             active_run_id,
-            held_input: state.held_input,
+            held_input: false,
             detail: state.incomplete.clone().or_else(|| {
                 state
                     .mutation
@@ -169,7 +173,7 @@ impl SessionControl {
 
     fn healthy(state: &State) -> Result<()> {
         if state.retired {
-            return Err(anyhow!("session released; retry the operation"));
+            return Err(anyhow!(SESSION_RELEASED));
         }
         if let Some(detail) = &state.incomplete {
             return Err(anyhow!(
@@ -177,6 +181,26 @@ impl SessionControl {
             ));
         }
         Ok(())
+    }
+
+    pub(crate) fn check_health(&self) -> Result<()> {
+        Self::healthy(&self.state.lock().expect("session control poisoned"))
+    }
+
+    pub(crate) fn try_admit_prompt(
+        self: &Arc<Self>,
+        cancel: &CancellationToken,
+    ) -> Result<Option<AdmittedWork>> {
+        let mut state = self.state.lock().expect("session control poisoned");
+        Self::healthy(&state)?;
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        if state.pause_requested {
+            return Err(OrdinaryPromptPaused.into());
+        }
+        state.admitted += 1;
+        Ok(Some(AdmittedWork(Some(self.clone()))))
     }
 
     pub(crate) fn try_admit(self: &Arc<Self>) -> Result<AdmittedWork> {
@@ -241,12 +265,7 @@ impl SessionControl {
     pub(crate) async fn admit(
         self: &Arc<Self>,
         cancel: &CancellationToken,
-        held_input: bool,
     ) -> Result<Option<AdmittedWork>> {
-        let mut held = HeldInput {
-            control: self,
-            active: false,
-        };
         loop {
             let notified = self.wake.notified();
             tokio::pin!(notified);
@@ -260,10 +279,6 @@ impl SessionControl {
                 if !state.pause_requested {
                     state.admitted += 1;
                     return Ok(Some(AdmittedWork(Some(self.clone()))));
-                }
-                if held_input {
-                    state.held_input = true;
-                    held.active = true;
                 }
             }
             tokio::select! { _ = cancel.cancelled() => return Ok(None), _ = notified => {} }
@@ -287,7 +302,6 @@ impl SessionControl {
         }
         let retain = state.pause_requested
             || state.mutation.is_some()
-            || state.held_input
             || state.incomplete.is_some()
             || native_active();
         if !retain {
@@ -335,24 +349,12 @@ impl Drop for PausedMutationGuard {
     }
 }
 
-struct HeldInput<'a> {
-    control: &'a SessionControl,
-    active: bool,
-}
-impl Drop for HeldInput<'_> {
-    fn drop(&mut self) {
-        if self.active {
-            self.control
-                .state
-                .lock()
-                .expect("session control poisoned")
-                .held_input = false;
-        }
-    }
-}
-
 pub(crate) struct AdmittedWork(Option<Arc<SessionControl>>);
 impl AdmittedWork {
+    pub(crate) fn control(&self) -> &Arc<SessionControl> {
+        self.0.as_ref().unwrap()
+    }
+
     pub(crate) fn check<T>(&mut self, result: Result<T>) -> Result<T> {
         if result.is_err() {
             self.0
@@ -445,6 +447,50 @@ impl Drop for ExecutionGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_prompt_admission_orders_health_cancellation_and_pause() {
+        let control = Arc::new(SessionControl::default());
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert!(control.try_admit_prompt(&cancelled).unwrap().is_none());
+        assert!(!control.is_busy());
+        let work = control
+            .try_admit_prompt(&CancellationToken::new())
+            .unwrap()
+            .unwrap();
+        control.request_pause(|| false).unwrap();
+        assert_eq!(
+            control.snapshot("session", None).phase,
+            SessionControlPhase::Pausing
+        );
+        control.check_health().unwrap();
+        work.complete();
+        assert_eq!(
+            control.snapshot("session", None).phase,
+            SessionControlPhase::Paused
+        );
+        assert!(control.try_admit_prompt(&cancelled).unwrap().is_none());
+        assert!(control
+            .try_admit_prompt(&CancellationToken::new())
+            .err()
+            .unwrap()
+            .is::<OrdinaryPromptPaused>());
+        control.mark_incomplete("earlier failure");
+        let error = control.try_admit_prompt(&cancelled).err().unwrap();
+        assert!(error.to_string().contains("earlier failure"));
+        assert!(!error.is::<OrdinaryPromptPaused>());
+        let retired = Arc::new(SessionControl::default());
+        assert!(retired.retire_if_idle(|| false));
+        assert_eq!(
+            retired
+                .try_admit_prompt(&cancelled)
+                .err()
+                .unwrap()
+                .to_string(),
+            SESSION_RELEASED
+        );
+    }
 
     #[test]
     fn retirement_and_admission_have_one_commitment_order() {
@@ -571,7 +617,7 @@ mod tests {
         control.request_pause(|| false).unwrap();
         let cancelled = CancellationToken::new();
         cancelled.cancel();
-        assert!(control.admit(&cancelled, true).await.unwrap().is_none());
+        assert!(control.admit(&cancelled).await.unwrap().is_none());
         assert!(!control.snapshot("session", None).held_input);
         control.resume().unwrap();
         control.try_admit().unwrap().complete();

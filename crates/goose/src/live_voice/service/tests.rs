@@ -138,7 +138,7 @@ async fn released_control_cannot_admit_or_reserve_native_voice_after_reopen() {
         .attach_session("reopened", 2, control_attachment())
         .await;
     services.control_pause("reopened").unwrap();
-    assert!(old.admit(&CancellationToken::new(), false).await.is_err());
+    assert!(old.admit(&CancellationToken::new()).await.is_err());
     assert!(old.resume().is_err());
     let (provider, _starts) = provider_channel();
     let voice = LiveVoiceService::for_test(provider, services.runtime.runs.clone());

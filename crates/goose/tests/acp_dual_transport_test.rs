@@ -490,7 +490,11 @@ fn http_controls_the_live_stdio_run_without_taking_its_attachment() {
                         }
                         if update["id"] == id {
                             assert!(update["error"].to_string().contains("settlement incomplete"), "{update}");
-                            assert!(saw_run && cleared, "active run indicator was not cleared");
+                            if id == 5 {
+                                assert!(saw_run && cleared, "active run indicator was not cleared");
+                            } else {
+                                assert!(!saw_run && !cleared, "initial refusal changed the run indicator");
+                            }
                             break;
                         }
                     }

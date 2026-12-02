@@ -11,6 +11,7 @@ use crate::acp::{PermissionDecision, ACP_CURRENT_MODEL};
 use crate::agents::extension::{Envs, PLATFORM_EXTENSIONS};
 use crate::agents::extension_manager::ClientContext;
 use crate::agents::mcp_client::GooseMcpHostInfo;
+use crate::agents::session_control::OrdinaryPromptPaused;
 use crate::agents::state_machine::{
     has_unapplied_tool_confirmation_response, pending_tool_confirmations,
 };
@@ -185,6 +186,15 @@ fn thinking_effort_error(error: anyhow::Error) -> agent_client_protocol::Error {
     base.data(format!("Failed to update thinking effort: {error:#}"))
 }
 
+fn prompt_admission_error(error: anyhow::Error) -> agent_client_protocol::Error {
+    let base = if error.is::<OrdinaryPromptPaused>() {
+        agent_client_protocol::Error::invalid_request()
+    } else {
+        agent_client_protocol::Error::internal_error()
+    };
+    base.data(error.to_string())
+}
+
 async fn resume_saved_provider_session(
     provider: &Arc<dyn Provider>,
     conversation: Option<&Conversation>,
@@ -225,6 +235,11 @@ const PROVIDER_CONFIG_STATUS_CHECK_CONCURRENCY: usize = 16;
 struct AgentStreamOutcome {
     was_cancelled: bool,
     output_token_limit_reached: bool,
+}
+
+enum SessionOpening {
+    Attached,
+    Stored(Box<Session>),
 }
 
 /// Releases a registry entry if the task consuming an agent stream is dropped
@@ -1945,8 +1960,10 @@ impl AcpConnection {
         self.handle_new_session(cx, args).await
     }
 
-    /// Loads the session on this connection unless it is already open here.
-    async fn open_session(&self, session_id: &str) -> Result<(), agent_client_protocol::Error> {
+    async fn resolve_session_opening(
+        &self,
+        session_id: &str,
+    ) -> Result<(&ConnectionTo<Client>, SessionOpening), agent_client_protocol::Error> {
         if self.closed_session_ids.lock().await.contains(session_id) {
             return Err(agent_client_protocol::Error::resource_not_found(Some(
                 session_id.to_string(),
@@ -1959,8 +1976,7 @@ impl AcpConnection {
                 .data(format!("Session not found: {}", session_id))
         })?;
         if self.has_session(session_id) {
-            self.attach_session(cx, session_id).await;
-            return Ok(());
+            return Ok((cx, SessionOpening::Attached));
         }
         if !self.platform_tools_enabled {
             return Err(agent_client_protocol::Error::invalid_params()
@@ -1975,8 +1991,28 @@ impl AcpConnection {
                 agent_client_protocol::Error::resource_not_found(Some(session_id.to_string()))
                     .data(format!("Session not found: {}", session_id))
             })?;
-        self.activate_acp_session(cx, &session).await?;
+        Ok((cx, SessionOpening::Stored(Box::new(session))))
+    }
+
+    async fn open_resolved_session(
+        &self,
+        cx: &ConnectionTo<Client>,
+        session_id: &str,
+        opening: SessionOpening,
+    ) -> Result<(), agent_client_protocol::Error> {
+        match opening {
+            SessionOpening::Attached => self.attach_session(cx, session_id).await,
+            SessionOpening::Stored(session) => {
+                self.activate_acp_session(cx, &session).await?;
+            }
+        }
         Ok(())
+    }
+
+    /// Loads the session on this connection unless it is already open here.
+    async fn open_session(&self, session_id: &str) -> Result<(), agent_client_protocol::Error> {
+        let (cx, opening) = self.resolve_session_opening(session_id).await?;
+        self.open_resolved_session(cx, session_id, opening).await
     }
 
     async fn start_active_run(
@@ -2381,53 +2417,61 @@ impl AcpConnection {
         let run_id = format!("run_{}", Uuid::new_v4());
         let cancel_token = CancellationToken::new();
 
-        self.open_session(&session_id).await?;
-        self.start_active_run(&session_id, run_id.clone(), cancel_token.clone())
-            .await?;
-
-        // Frees the run if this future is dropped mid-prompt (e.g. the roaming
-        // connection carrying it is revoked or lost); a normal completion's
-        // explicit clear wins and makes the guard's cleanup a no-op.
-        let _run_guard = ActiveRunDropGuard {
-            services: Arc::clone(&self.services),
-            session_id: session_id.clone(),
-            run_id: run_id.clone(),
-            cancel_token: cancel_token.clone(),
+        let (session_cx, opening) = self.resolve_session_opening(&session_id).await?;
+        let runtime = &self.services.runtime;
+        let admission = match &opening {
+            SessionOpening::Attached => {
+                runtime.with_attached_control(&session_id, self.connection_id, |control| {
+                    control.try_admit_prompt(&cancel_token)
+                })
+            }
+            SessionOpening::Stored(_) => runtime.with_control_or_insert(&session_id, |control| {
+                control.try_admit_prompt(&cancel_token)
+            }),
+        };
+        let Some(preparation) = admission.map_err(prompt_admission_error)? else {
+            return Ok(PromptResponse::new(StopReason::Cancelled));
         };
 
-        if cancel_token.is_cancelled() {
-            self.clear_active_run(&session_id, &run_id).await;
-            Self::send_active_run_update(cx, &args.session_id, None)?;
-            return Ok(PromptResponse::new(StopReason::Cancelled));
+        let mut run_guard = None;
+        let mut run_announced = false;
+        let prepared: Result<bool, agent_client_protocol::Error> = async {
+            self.open_resolved_session(session_cx, &session_id, opening)
+                .await?;
+            self.start_active_run(&session_id, run_id.clone(), cancel_token.clone())
+                .await?;
+            run_guard = Some(ActiveRunDropGuard {
+                services: Arc::clone(&self.services),
+                session_id: session_id.clone(),
+                run_id: run_id.clone(),
+                cancel_token: cancel_token.clone(),
+            });
+            if cancel_token.is_cancelled() {
+                return Ok(false);
+            }
+            Self::send_active_run_update(cx, &args.session_id, Some(&run_id))?;
+            run_announced = true;
+            self.send_local_inference_progress_update(cx, &args.session_id, &session_id)
+                .await?;
+            Ok(true)
         }
-
-        if let Err(error) = Self::send_active_run_update(cx, &args.session_id, Some(&run_id)) {
-            self.clear_active_run(&session_id, &run_id).await;
-            return Err(error);
-        }
-
-        let control = self.services.runtime.ensure_control(&session_id);
-        let preparation = match control.admit(&cancel_token, true).await.internal_err() {
-            Ok(Some(preparation)) => preparation,
-            Ok(None) => {
+        .await;
+        preparation.complete();
+        match prepared {
+            Ok(true) => {}
+            Ok(false) => {
                 self.clear_active_run(&session_id, &run_id).await;
-                Self::send_active_run_update(cx, &args.session_id, None)?;
                 return Ok(PromptResponse::new(StopReason::Cancelled));
             }
             Err(error) => {
-                self.clear_active_run(&session_id, &run_id).await;
-                let _ = Self::send_active_run_update(cx, &args.session_id, None);
+                if run_guard.is_some() {
+                    self.clear_active_run(&session_id, &run_id).await;
+                    if run_announced {
+                        let _ = Self::send_active_run_update(cx, &args.session_id, None);
+                    }
+                }
                 return Err(error);
             }
-        };
-        let progress = self
-            .send_local_inference_progress_update(cx, &args.session_id, &session_id)
-            .await;
-        preparation.complete();
-        if let Err(error) = progress {
-            self.clear_active_run(&session_id, &run_id).await;
-            let _ = Self::send_active_run_update(cx, &args.session_id, None);
-            return Err(error);
         }
 
         let user_message = Self::convert_acp_prompt_to_message(&args.prompt);
@@ -2451,8 +2495,12 @@ impl AcpConnection {
             Err(error) => {
                 self.clear_active_run(&session_id, &run_id).await;
                 let _ = Self::send_active_run_update(cx, &args.session_id, None);
-                return Err(agent_client_protocol::Error::internal_error()
-                    .data(format!("Error getting agent reply: {error}")));
+                return Err(if error.is::<OrdinaryPromptPaused>() {
+                    prompt_admission_error(error)
+                } else {
+                    agent_client_protocol::Error::internal_error()
+                        .data(format!("Error getting agent reply: {error}"))
+                });
             }
         };
         let forward =

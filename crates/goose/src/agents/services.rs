@@ -12,7 +12,7 @@ use tracing_futures::Instrument;
 
 use super::delegation_profile::DelegationProfileCatalog;
 use super::gen_ai_telemetry;
-use super::session_control::ExecutionGuard;
+use super::session_control::{AdmittedWork, ExecutionGuard};
 use super::tool_confirmation_coordinator::{ActiveTurnGuard, ConfirmationAnswer};
 use crate::action_required_manager::ElicitationOutcome;
 use crate::agents::extension::{ExtensionConfig, ExtensionError, ExtensionResult};
@@ -1038,6 +1038,25 @@ impl StateMachineServices {
         ))
     }
 
+    pub(crate) async fn admit_prompt(
+        &self,
+        session_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Option<AdmittedWork>> {
+        if let Some(result) = self
+            .runtime
+            .with_mapped_control(session_id, |control| control.try_admit_prompt(cancel))
+        {
+            return result;
+        }
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        self.session_manager.get_session(session_id, false).await?;
+        self.runtime
+            .with_control_or_insert(session_id, |control| control.try_admit_prompt(cancel))
+    }
+
     async fn start_reply(
         self: &Arc<Self>,
         user_message: Message,
@@ -1095,61 +1114,71 @@ impl StateMachineServices {
             }
         }
 
-        let (turn_guard, evicted) = {
-            let _lifetime = self.runtime.lock_lifetime(&session_id).await;
-            let turn_guard = self
-                .runtime
-                .confirmations
-                .session(&session_id)
-                .try_start_turn()?;
-            let evicted = self.runtime.touch(&session_id);
-            (turn_guard, evicted)
-        };
-        self.evict(evicted).await;
-        turn_guard.state().start_new_turn();
-        let control = self.runtime.ensure_control(&session_id);
-        let Some(mut work) = control.admit(&cancel, true).await? else {
+        let Some(work) = self.admit_prompt(&session_id, &cancel).await? else {
             return Ok(Box::pin(futures::stream::empty()));
         };
-        if let Some(schedule_id) = session_config.schedule_id.clone() {
-            work.check(
+        let control = work.control().clone();
+        let prepared: Result<Option<ActiveTurnGuard>> = async {
+            let (turn_guard, evicted) = {
+                let _lifetime = self.runtime.lock_lifetime(&session_id).await;
+                control.check_health()?;
+                if cancel.is_cancelled() {
+                    return Ok(None);
+                }
+                let turn_guard = self
+                    .runtime
+                    .confirmations
+                    .session(&session_id)
+                    .try_start_turn()?;
+                let evicted = self.runtime.touch(&session_id);
+                (turn_guard, evicted)
+            };
+            self.evict(evicted).await;
+            control.check_health()?;
+            if cancel.is_cancelled() {
+                return Ok(None);
+            }
+            turn_guard.state().start_new_turn();
+            if let Some(schedule_id) = session_config.schedule_id.clone() {
                 session_manager
                     .update(&session_id)
                     .schedule_id(Some(schedule_id))
                     .apply()
-                    .await,
-            )?;
-        }
-        work.check(
+                    .await?;
+            }
             session_manager
                 .add_message(&session_config.id, &user_message)
-                .await,
-        )?;
-        work.check(self.emit_hooks_for_saved_prompt(&session_config.id).await)?;
+                .await?;
+            self.emit_hooks_for_saved_prompt(&session_config.id).await?;
 
-        if !self.disable_session_naming {
-            let provider = work.check(self.provider(&session_config.id).await)?;
-            let manager = session_manager.clone();
-            let tx = self.runtime.session_names(&session_id);
-            let id = session_id.clone();
-            let provider = provider.clone();
-            tokio::spawn(async move {
-                match manager.maybe_update_name(&id, provider).await {
-                    Ok(Some(update)) => {
-                        if let Some(tx) = tx {
-                            if tx.send(update).is_err() {
-                                tracing::warn!("Failed to publish generated session name");
+            if !self.disable_session_naming {
+                let provider = self.provider(&session_config.id).await?;
+                let manager = session_manager.clone();
+                let tx = self.runtime.session_names(&session_id);
+                let id = session_id.clone();
+                let provider = provider.clone();
+                tokio::spawn(async move {
+                    match manager.maybe_update_name(&id, provider).await {
+                        Ok(Some(update)) => {
+                            if let Some(tx) = tx {
+                                if tx.send(update).is_err() {
+                                    tracing::warn!("Failed to publish generated session name");
+                                }
                             }
                         }
+                        Ok(None) => {}
+                        Err(e) => tracing::warn!("Failed to generate session description: {}", e),
                     }
-                    Ok(None) => {}
-                    Err(e) => tracing::warn!("Failed to generate session description: {}", e),
-                }
-            });
+                });
+            }
+            Ok(Some(turn_guard))
         }
-
-        let execution = control.begin_execution();
+        .await;
+        let prepared = prepared.map(|turn| turn.map(|guard| (guard, control.begin_execution())));
         work.complete();
+        let Some((turn_guard, execution)) = prepared? else {
+            return Ok(Box::pin(futures::stream::empty()));
+        };
         Ok(self.turn(session_config, cancel, turn_guard, execution, true))
     }
 
@@ -1166,7 +1195,7 @@ impl StateMachineServices {
             .try_start_turn()?;
         turn_guard.state().start_new_turn();
         let control = self.runtime.ensure_control(&session_config.id);
-        let Some(mut work) = control.admit(&cancel, false).await? else {
+        let Some(mut work) = control.admit(&cancel).await? else {
             return Ok(Box::pin(futures::stream::empty()));
         };
         work.check(self.emit_hooks_for_saved_prompt(&session_config.id).await)?;
@@ -1316,7 +1345,7 @@ impl StateMachineServices {
         execution: &'a ExecutionGuard,
     ) -> Result<BoxStream<'a, Result<AgentEvent>>> {
         execution.boundary(&cancel);
-        let Some(mut work) = execution.control().admit(&cancel, false).await? else {
+        let Some(mut work) = execution.control().admit(&cancel).await? else {
             execution.unsettled();
             let snapshot = self
                 .runtime
@@ -1696,6 +1725,50 @@ fn selection(session: &Session) -> Vec<ExtensionConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn prompt_first_use_validation_and_cancellation_create_no_failed_control() {
+        let root = tempfile::tempdir().unwrap();
+        let services = StateMachineServices::for_tool_tests(root.path().to_owned());
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert!(services
+            .admit_prompt("missing", &cancelled)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(services
+            .admit_prompt("missing", &CancellationToken::new())
+            .await
+            .is_err());
+        assert!(services.runtime.control("missing").is_none());
+        let session = services
+            .session_manager
+            .create_session(
+                root.path().to_owned(),
+                "first use".into(),
+                crate::session::SessionType::User,
+                GooseMode::Auto,
+            )
+            .await
+            .unwrap();
+        let work = services
+            .admit_prompt(&session.id, &CancellationToken::new())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            work.control(),
+            &services.runtime.control(&session.id).unwrap()
+        ));
+        work.complete();
+        assert!(services
+            .runtime
+            .control(&session.id)
+            .unwrap()
+            .check_health()
+            .is_ok());
+    }
 
     mod session_lru {
         use std::sync::atomic::{AtomicUsize, Ordering};

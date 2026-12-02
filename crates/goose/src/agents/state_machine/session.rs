@@ -376,10 +376,7 @@ pub(crate) async fn run(
                         break;
                     }
                     execution.boundary(emit.cancel_token());
-                    let work = execution
-                        .control()
-                        .admit(emit.cancel_token(), false)
-                        .await?;
+                    let work = execution.control().admit(emit.cancel_token()).await?;
                     execution.unsettled();
                     work
                 }

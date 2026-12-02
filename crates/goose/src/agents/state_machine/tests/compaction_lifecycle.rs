@@ -799,6 +799,9 @@ async fn a_small_model_compacts_a_large_tool_result_out_of_the_conversation() ->
 mod paused_management_compaction {
     use super::super::dummy_api::ResponseGate;
     use super::*;
+    use crate::acp::server::{
+        serve, AcpBuiltinSelection, AcpConnection, AcpConnectionOptions, LiveVoiceService,
+    };
     use crate::agents::{
         ContextCompactionError, SessionConfig, StateMachineServices, SummaryAlgorithm,
     };
@@ -808,8 +811,675 @@ mod paused_management_compaction {
     use crate::session::{CompactionFailure, SessionType};
     use futures::TryStreamExt;
     use goose_sdk_types::custom_requests::SessionControlPhase;
+    use serde_json::{json, Value};
     use std::sync::Arc;
     use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines};
+    use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+    use tokio_util::task::AbortOnDropHandle;
+
+    type AcpOutput = Lines<BufReader<DuplexStream>>;
+
+    async fn send_acp(
+        input: &mut DuplexStream,
+        id: u64,
+        method: &str,
+        params: Value,
+    ) -> Result<()> {
+        let request = json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params});
+        input.write_all(format!("{request}\n").as_bytes()).await?;
+        Ok(())
+    }
+
+    async fn next_acp(output: &mut AcpOutput) -> Result<Value> {
+        let line = tokio::time::timeout(Duration::from_secs(15), output.next_line())
+            .await??
+            .ok_or_else(|| anyhow::anyhow!("ACP output closed"))?;
+        Ok(serde_json::from_str(&line)?)
+    }
+
+    async fn acp_response(output: &mut AcpOutput, id: u64) -> Result<(Value, Vec<Value>)> {
+        let mut updates = Vec::new();
+        loop {
+            let message = next_acp(output).await?;
+            if message["id"] == id {
+                return Ok((message, updates));
+            }
+            updates.push(message);
+        }
+    }
+
+    async fn start_acp(
+        pipeline: &pipeline::TestPipeline,
+    ) -> Result<(DuplexStream, AcpOutput, AbortOnDropHandle<Result<()>>)> {
+        let services = pipeline.services().await.clone();
+        let live_voice = Arc::new(LiveVoiceService::from_config(services.runtime.runs.clone()));
+        let connection = Arc::new(
+            AcpConnection::new(AcpConnectionOptions {
+                provider_factory: Arc::new(|_| {
+                    Box::pin(async { anyhow::bail!("pipeline provider is already selected") })
+                }),
+                builtin_selection: AcpBuiltinSelection::default(),
+                platform_tools_enabled: true,
+                config_dir: pipeline.session().await?.working_dir,
+                services,
+                additional_source_roots: Vec::new(),
+                session_cwd: None,
+                live_voice,
+            })
+            .await?,
+        );
+        let (mut input, server_input) = tokio::io::duplex(64 * 1024);
+        let (server_output, output) = tokio::io::duplex(64 * 1024);
+        let serving = AbortOnDropHandle::new(tokio::spawn(serve(
+            connection,
+            server_input.compat(),
+            server_output.compat_write(),
+        )));
+        let mut output = BufReader::new(output).lines();
+        send_acp(
+            &mut input,
+            1,
+            "initialize",
+            json!({"protocolVersion":1, "clientCapabilities":{}}),
+        )
+        .await?;
+        let (response, _) = acp_response(&mut output, 1).await?;
+        anyhow::ensure!(response.get("error").is_none(), "{response}");
+        Ok((input, output, serving))
+    }
+
+    async fn load_acp(
+        pipeline: &pipeline::TestPipeline,
+        input: &mut DuplexStream,
+        output: &mut AcpOutput,
+    ) -> Result<()> {
+        send_acp(
+            input,
+            2,
+            "session/load",
+            json!({"sessionId":pipeline.session_id,
+                "cwd":pipeline.session().await?.working_dir, "mcpServers":[]}),
+        )
+        .await?;
+        let (response, mut updates) = acp_response(output, 2).await?;
+        anyhow::ensure!(response.get("error").is_none(), "{response}");
+        while !updates.iter().any(|message| {
+            message["params"]["sessionId"] == pipeline.session_id
+                && message["params"]["update"]["sessionUpdate"] == "available_commands_update"
+        }) {
+            updates.push(next_acp(output).await?);
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn acp_load_uses_the_pipeline_provider_and_persists_its_reply() -> Result<()> {
+        let (pipeline, api) = test_pipeline().await?;
+        let gate = api
+            .on("ACP foundation prompt")
+            .hold_reply("ACP foundation reply");
+        let _release = Release(gate.clone());
+        let (mut input, mut output, serving) = start_acp(&pipeline).await?;
+        let result: Result<()> = async {
+            load_acp(&pipeline, &mut input, &mut output).await?;
+            send_acp(
+                &mut input,
+                3,
+                "session/prompt",
+                json!({"sessionId":pipeline.session_id,
+                    "prompt":[{"type":"text", "text":"ACP foundation prompt"}]}),
+            )
+            .await?;
+            tokio::time::timeout(Duration::from_secs(15), gate.entered()).await?;
+            assert_eq!(api.call_count(), 1);
+            gate.release();
+            let (response, updates) = acp_response(&mut output, 3).await?;
+            assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+            let text: String = updates
+                .iter()
+                .filter(|message| {
+                    message["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
+                })
+                .filter_map(|message| message["params"]["update"]["content"]["text"].as_str())
+                .collect();
+            assert_eq!(text, "ACP foundation reply");
+            let session = pipeline.session().await?;
+            let conversation = session.conversation.unwrap();
+            for text in ["ACP foundation prompt", "ACP foundation reply"] {
+                assert_eq!(
+                    conversation
+                        .messages()
+                        .iter()
+                        .filter(|message| message.as_concat_text() == text)
+                        .count(),
+                    1
+                );
+            }
+            assert_eq!(api.call_count(), 1);
+            Ok(())
+        }
+        .await;
+        gate.release();
+        let shutdown = input.shutdown().await;
+        let served = tokio::time::timeout(Duration::from_secs(15), serving).await;
+        result?;
+        shutdown?;
+        served???;
+        Ok(())
+    }
+
+    async fn prompt_acp(
+        input: &mut DuplexStream,
+        id: u64,
+        session_id: &str,
+        text: &str,
+    ) -> Result<()> {
+        send_acp(
+            input,
+            id,
+            "session/prompt",
+            json!({"sessionId":session_id,
+            "prompt":[{"type":"text", "text":text}]}),
+        )
+        .await
+    }
+
+    fn run_updates(updates: &[Value]) -> Vec<Value> {
+        updates
+            .iter()
+            .filter_map(|message| {
+                message["params"]["update"]["_meta"]["goose"]
+                    .get("activeRunId")
+                    .cloned()
+            })
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn acp_prompt_refuses_during_management_compaction_and_recalculation() -> Result<()> {
+        use super::super::hooks_lifecycle::{HookTestEnv, RECORD_AND_ALLOW_SCRIPT};
+        for recalculating in [false, true] {
+            let hooks = HookTestEnv::new("UserPromptSubmit", RECORD_AND_ALLOW_SCRIPT);
+            let (pipeline, api) = test_pipeline().await?;
+            let pipeline = pipeline.with_hook_manager(hooks.hook_manager());
+            pipeline
+                .seed([Message::user().with_text("management source")])
+                .await?;
+            let target = if recalculating {
+                Some(marked_target(&pipeline, "original summary").await?)
+            } else {
+                None
+            };
+            let inputs =
+                vec![pipeline.session().await?.stored_message_references.unwrap()[0].to_string()];
+            let (mut input, mut output, serving) = start_acp(&pipeline).await?;
+            let services = pipeline.services().await.clone();
+            let gate = api.on(SUMMARIZE_HISTORY).hold_reply("managed summary");
+            let _release = Release(gate.clone());
+            let mut management = None;
+            let result: Result<()> = async {
+                load_acp(&pipeline, &mut input, &mut output).await?;
+                services.control_pause(&pipeline.session_id)?;
+                management = Some(AbortOnDropHandle::new(tokio::spawn({
+                    let services = services.clone();
+                    let id = pipeline.session_id.clone();
+                    async move {
+                        if let Some(target) = target {
+                            services
+                                .recalculate_stored_summary(
+                                    id,
+                                    target,
+                                    inputs,
+                                    Some(SummaryAlgorithm::Conversation),
+                                )
+                                .await
+                        } else {
+                            services.compact_stored_context(id).await
+                        }
+                    }
+                })));
+                tokio::time::timeout(Duration::from_secs(15), gate.entered()).await?;
+                let before = pipeline.session().await?;
+                prompt_acp(&mut input, 3, &pipeline.session_id, "retry ordinary input").await?;
+                let (rejected, updates) = acp_response(&mut output, 3).await?;
+                assert_eq!(
+                    rejected["error"]["code"],
+                    json!(agent_client_protocol::ErrorCode::InvalidRequest),
+                    "{rejected}"
+                );
+                assert!(run_updates(&updates).is_empty());
+                let after = pipeline.session().await?;
+                assert_eq!(after.conversation, before.conversation);
+                assert_eq!(
+                    after.stored_message_references,
+                    before.stored_message_references
+                );
+                assert!(hooks.payloads().is_empty());
+                assert_eq!(api.call_count(), 1);
+                assert!(services.control_resume(&pipeline.session_id).is_err());
+                gate.release();
+                let receipt =
+                    tokio::time::timeout(Duration::from_secs(15), management.take().unwrap())
+                        .await???;
+                assert!(pipeline
+                    .session_manager
+                    .read_stored_message(&pipeline.session_id, &receipt.reference)
+                    .await?
+                    .message
+                    .is_compaction_summary());
+                assert_eq!(
+                    services.control_status(&pipeline.session_id)?.phase,
+                    SessionControlPhase::Paused
+                );
+                services.control_resume(&pipeline.session_id)?;
+                api.on("retry ordinary input").reply("retried once");
+                prompt_acp(&mut input, 4, &pipeline.session_id, "retry ordinary input").await?;
+                let (retried, _) = acp_response(&mut output, 4).await?;
+                assert_eq!(retried["result"]["stopReason"], "end_turn", "{retried}");
+                let messages = pipeline.session().await?.conversation.unwrap();
+                assert_eq!(
+                    messages
+                        .iter()
+                        .filter(|message| message.as_concat_text() == "retry ordinary input")
+                        .count(),
+                    1
+                );
+                assert_eq!(messages.last().unwrap().as_concat_text(), "retried once");
+                assert_eq!(hooks.payloads().len(), 1);
+                assert_eq!(api.call_count(), 2);
+                Ok(())
+            }
+            .await;
+            gate.release();
+            if let Some(management) = management {
+                let _ = tokio::time::timeout(Duration::from_secs(15), management).await;
+            }
+            let shutdown = input.shutdown().await;
+            let served = tokio::time::timeout(Duration::from_secs(15), serving).await;
+            result?;
+            shutdown?;
+            served???;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn acp_prompt_refuses_while_edit_waits_for_storage() -> Result<()> {
+        use super::super::hooks_lifecycle::{HookTestEnv, RECORD_AND_ALLOW_SCRIPT};
+        use crate::session::context_edit::{ContextInstructions, StoredContextEdit};
+        let hooks = HookTestEnv::new("UserPromptSubmit", RECORD_AND_ALLOW_SCRIPT);
+        let (pipeline, api) = test_pipeline().await?;
+        let pipeline = pipeline.with_hook_manager(hooks.hook_manager());
+        let services = pipeline.services().await.clone();
+        let (mut input, mut output, serving) = start_acp(&pipeline).await?;
+        let mut held = Vec::new();
+        let mut editing = None;
+        let result: Result<()> = async {
+            load_acp(&pipeline, &mut input, &mut output).await?;
+            services.control_pause(&pipeline.session_id)?;
+            let pool = services.session_manager.storage().pool().await?;
+            for _ in 0..pool.options().get_max_connections() {
+                held.push(pool.acquire().await?);
+            }
+            editing = Some(AbortOnDropHandle::new(tokio::spawn({
+                let services = services.clone();
+                let id = pipeline.session_id.clone();
+                async move {
+                    services
+                        .edit_stored_context(
+                            id,
+                            StoredContextEdit {
+                                operations: vec![],
+                                instructions: Some(ContextInstructions {
+                                    system_prompt_override: Some("edited while paused".into()),
+                                    system_prompt_extras: vec![],
+                                }),
+                            },
+                        )
+                        .await
+                }
+            })));
+            tokio::time::timeout(Duration::from_secs(15), async {
+                while services
+                    .control_status(&pipeline.session_id)
+                    .unwrap()
+                    .detail
+                    .as_deref()
+                    != Some("context edit in progress")
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await?;
+            prompt_acp(&mut input, 3, &pipeline.session_id, "blocked edit input").await?;
+            let (rejected, updates) = acp_response(&mut output, 3).await?;
+            assert_eq!(
+                rejected["error"]["code"],
+                json!(agent_client_protocol::ErrorCode::InvalidRequest),
+                "{rejected}"
+            );
+            assert!(run_updates(&updates).is_empty());
+            assert!(hooks.payloads().is_empty());
+            assert_eq!(api.call_count(), 0);
+            assert!(services.control_resume(&pipeline.session_id).is_err());
+            held.clear();
+            let receipt =
+                tokio::time::timeout(Duration::from_secs(15), editing.take().unwrap()).await???;
+            assert!(receipt.results.is_empty());
+            let session = pipeline.session().await?;
+            assert_eq!(
+                session.system_prompt_override.as_deref(),
+                Some("edited while paused")
+            );
+            assert!(session.conversation.unwrap().is_empty());
+            assert_eq!(
+                services.control_status(&pipeline.session_id)?.phase,
+                SessionControlPhase::Paused
+            );
+            services.control_resume(&pipeline.session_id)?;
+            Ok(())
+        }
+        .await;
+        held.clear();
+        if let Some(editing) = editing {
+            let _ = tokio::time::timeout(Duration::from_secs(15), editing).await;
+        }
+        let shutdown = input.shutdown().await;
+        let served = tokio::time::timeout(Duration::from_secs(15), serving).await;
+        result?;
+        shutdown?;
+        served???;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn acp_preparation_late_pause_and_prompt_first_close_settle_cleanly() -> Result<()> {
+        use super::super::hooks_lifecycle::{HookTestEnv, RECORD_AND_ALLOW_SCRIPT};
+        for close in [false, true] {
+            let hooks = HookTestEnv::new("UserPromptSubmit", RECORD_AND_ALLOW_SCRIPT);
+            let (pipeline, api) = test_pipeline().await?;
+            let pipeline = pipeline.with_hook_manager(hooks.hook_manager());
+            let (mut input, mut output, serving) = start_acp(&pipeline).await?;
+            let services = pipeline.services().await.clone();
+            let result: Result<()> = async {
+                load_acp(&pipeline, &mut input, &mut output).await?;
+                let control = services.runtime.control(&pipeline.session_id).unwrap();
+                let lifetime = services.runtime.lock_lifetime(&pipeline.session_id).await;
+                prompt_acp(&mut input, 3, &pipeline.session_id, "unprepared input").await?;
+                tokio::time::timeout(Duration::from_secs(15), async {
+                    while !control.is_busy() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await?;
+                if close {
+                    send_acp(
+                        &mut input,
+                        4,
+                        "session/close",
+                        json!({"sessionId":pipeline.session_id}),
+                    )
+                    .await?;
+                    prompt_acp(&mut input, 5, &pipeline.session_id, "closed probe").await?;
+                    let (probe, updates) = acp_response(&mut output, 5).await?;
+                    assert_eq!(
+                        probe["error"]["code"],
+                        json!(agent_client_protocol::ErrorCode::ResourceNotFound),
+                        "{probe}"
+                    );
+                    assert!(run_updates(&updates).is_empty());
+                } else {
+                    services.control_pause(&pipeline.session_id)?;
+                    assert_eq!(
+                        services.control_status(&pipeline.session_id)?.phase,
+                        SessionControlPhase::Pausing
+                    );
+                }
+                drop(lifetime);
+                let (rejected, updates) = acp_response(&mut output, 3).await?;
+                assert_eq!(
+                    rejected["error"]["code"],
+                    json!(if close {
+                        agent_client_protocol::ErrorCode::ResourceNotFound
+                    } else {
+                        agent_client_protocol::ErrorCode::InvalidRequest
+                    }),
+                    "{rejected}"
+                );
+                if close {
+                    let closed =
+                        if let Some(response) = updates.iter().find(|message| message["id"] == 4) {
+                            response.clone()
+                        } else {
+                            acp_response(&mut output, 4).await?.0
+                        };
+                    assert!(closed.get("error").is_none(), "{closed}");
+                    assert!(run_updates(&updates).is_empty());
+                    assert!(control
+                        .snapshot(&pipeline.session_id, None)
+                        .detail
+                        .is_none());
+                } else {
+                    let indicators = run_updates(&updates);
+                    assert_eq!(indicators.len(), 2);
+                    assert!(indicators[0].is_string());
+                    assert!(indicators[1].is_null());
+                    assert_eq!(
+                        services.control_status(&pipeline.session_id)?.phase,
+                        SessionControlPhase::Paused
+                    );
+                    services.control_resume(&pipeline.session_id)?;
+                }
+                assert!(pipeline.session().await?.conversation.unwrap().is_empty());
+                assert!(hooks.payloads().is_empty());
+                assert_eq!(api.call_count(), 0);
+                Ok(())
+            }
+            .await;
+            let shutdown = input.shutdown().await;
+            let served = tokio::time::timeout(Duration::from_secs(15), serving).await;
+            result?;
+            shutdown?;
+            served???;
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn acp_duplicate_and_live_exclusion_preserve_incumbent_ownership() -> Result<()> {
+        let (pipeline, api) = test_pipeline().await?;
+        let services = pipeline.services().await.clone();
+        let gate = api
+            .on("original ACP input")
+            .hold_reply("original ACP completed");
+        let _release = Release(gate.clone());
+        let (mut input, mut output, serving) = start_acp(&pipeline).await?;
+        let result: Result<()> = async {
+            load_acp(&pipeline, &mut input, &mut output).await?;
+            prompt_acp(&mut input, 3, &pipeline.session_id, "original ACP input").await?;
+            tokio::time::timeout(Duration::from_secs(15), gate.entered()).await?;
+            let incumbent = services
+                .runtime
+                .runs
+                .agent_run_id(&pipeline.session_id)
+                .unwrap();
+            prompt_acp(&mut input, 4, &pipeline.session_id, "duplicate ACP input").await?;
+            let (rejected, updates) = acp_response(&mut output, 4).await?;
+            assert_eq!(
+                rejected["error"]["code"],
+                json!(agent_client_protocol::ErrorCode::InvalidParams),
+                "{rejected}"
+            );
+            assert!(rejected["error"]["data"]
+                .as_str()
+                .unwrap()
+                .contains(&incumbent));
+            assert!(run_updates(&updates)
+                .iter()
+                .all(|run| run == &json!(incumbent)));
+            assert_eq!(
+                services
+                    .runtime
+                    .runs
+                    .agent_run_id(&pipeline.session_id)
+                    .as_deref(),
+                Some(incumbent.as_str())
+            );
+            assert!(services
+                .control_status(&pipeline.session_id)?
+                .detail
+                .is_none());
+            gate.release();
+            let (original, updates) = acp_response(&mut output, 3).await?;
+            assert_eq!(original["result"]["stopReason"], "end_turn", "{original}");
+            assert!(run_updates(&updates).last().is_some_and(Value::is_null));
+            let before = pipeline.session().await?;
+            assert!(!before
+                .conversation
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|message| message.as_concat_text() == "duplicate ACP input"));
+            assert!(services.runtime.runs.start_live(&pipeline.session_id));
+            prompt_acp(&mut input, 5, &pipeline.session_id, "live excluded input").await?;
+            let (rejected, updates) = acp_response(&mut output, 5).await?;
+            assert_eq!(
+                rejected["error"]["code"],
+                json!(agent_client_protocol::ErrorCode::InvalidParams),
+                "{rejected}"
+            );
+            assert_eq!(
+                rejected["error"]["data"],
+                "session already has an active Live run"
+            );
+            assert!(run_updates(&updates).is_empty());
+            assert!(services.runtime.runs.live_active(&pipeline.session_id));
+            assert!(services
+                .runtime
+                .runs
+                .agent_run_id(&pipeline.session_id)
+                .is_none());
+            assert_eq!(pipeline.session().await?.conversation, before.conversation);
+            assert!(services
+                .control_status(&pipeline.session_id)?
+                .detail
+                .is_none());
+            assert_eq!(api.call_count(), 1);
+            Ok(())
+        }
+        .await;
+        gate.release();
+        services.runtime.runs.finish_live(&pipeline.session_id);
+        let shutdown = input.shutdown().await;
+        let served = tokio::time::timeout(Duration::from_secs(15), serving).await;
+        result?;
+        shutdown?;
+        served???;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn acp_lazy_activation_error_is_settled_and_invalid_ids_create_no_control() -> Result<()>
+    {
+        use super::super::hooks_lifecycle::{HookTestEnv, RECORD_AND_ALLOW_SCRIPT};
+        use crate::session::{EnabledExtensionsState, ExtensionState};
+        let hooks = HookTestEnv::new("UserPromptSubmit", RECORD_AND_ALLOW_SCRIPT);
+        let (pipeline, api) = test_pipeline().await?;
+        let pipeline = pipeline.with_hook_manager(hooks.hook_manager());
+        let (mut input, mut output, serving) = start_acp(&pipeline).await?;
+        let services = pipeline.services().await.clone();
+        let result: Result<()> = async {
+            prompt_acp(&mut input, 3, "missing-session", "missing input").await?;
+            let (missing, updates) = acp_response(&mut output, 3).await?;
+            assert_eq!(
+                missing["error"]["code"],
+                json!(agent_client_protocol::ErrorCode::ResourceNotFound),
+                "{missing}"
+            );
+            assert!(run_updates(&updates).is_empty());
+            assert!(services.runtime.control("missing-session").is_none());
+            let original = pipeline.session().await?.extension_data;
+            let mut data = original.clone();
+            let duplicate: crate::agents::extension::ExtensionConfig =
+                serde_json::from_value(json!({"type":"streamable_http",
+                "name":"duplicate", "uri":"http://127.0.0.1:1/never-connect"}))?;
+            EnabledExtensionsState::new(vec![duplicate.clone(), duplicate])
+                .to_extension_data(&mut data)?;
+            pipeline
+                .session_manager
+                .update(&pipeline.session_id)
+                .extension_data(data)
+                .apply()
+                .await?;
+            let producer = services
+                .current_tools(&pipeline.session_id)
+                .await
+                .err()
+                .expect("native duplicate key validation");
+            prompt_acp(
+                &mut input,
+                4,
+                &pipeline.session_id,
+                "failed activation input",
+            )
+            .await?;
+            let (failed, updates) = acp_response(&mut output, 4).await?;
+            assert_eq!(
+                failed["error"]["code"],
+                json!(agent_client_protocol::ErrorCode::InternalError),
+                "{failed}"
+            );
+            assert_eq!(failed["error"]["data"], producer.to_string());
+            assert!(run_updates(&updates).is_empty());
+            assert!(services
+                .runtime
+                .runs
+                .agent_run_id(&pipeline.session_id)
+                .is_none());
+            assert!(pipeline.session().await?.conversation.unwrap().is_empty());
+            assert_eq!(api.call_count(), 0);
+            assert!(hooks.payloads().is_empty());
+            let control = services.runtime.control(&pipeline.session_id).unwrap();
+            control.request_pause(|| false)?;
+            assert_eq!(
+                control.snapshot(&pipeline.session_id, None).phase,
+                SessionControlPhase::Paused
+            );
+            control.resume()?;
+            pipeline
+                .session_manager
+                .update(&pipeline.session_id)
+                .extension_data(original)
+                .apply()
+                .await?;
+            api.on("corrected ACP input").reply("corrected ACP reply");
+            prompt_acp(&mut input, 5, &pipeline.session_id, "corrected ACP input").await?;
+            let (corrected, _) = acp_response(&mut output, 5).await?;
+            assert_eq!(corrected["result"]["stopReason"], "end_turn", "{corrected}");
+            assert_eq!(
+                pipeline
+                    .session()
+                    .await?
+                    .conversation
+                    .unwrap()
+                    .last()
+                    .unwrap()
+                    .as_concat_text(),
+                "corrected ACP reply"
+            );
+            assert_eq!(api.call_count(), 1);
+            assert_eq!(hooks.payloads().len(), 1);
+            Ok(())
+        }
+        .await;
+        let shutdown = input.shutdown().await;
+        let served = tokio::time::timeout(Duration::from_secs(15), serving).await;
+        result?;
+        shutdown?;
+        served???;
+        Ok(())
+    }
 
     async fn paused(pipeline: &pipeline::TestPipeline) -> Result<Arc<StateMachineServices>> {
         let services = pipeline.services().await.clone();
