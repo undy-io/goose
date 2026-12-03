@@ -375,6 +375,42 @@ pub struct StoredContextInstructionExtra {
     pub text: String,
 }
 
+/// Compact stored context while its live native owner acknowledges pause.
+#[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema, JsonRpcRequest)]
+#[request(method = "_goose/unstable/session/context/compact", response = StoredContextCompactionResponse)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StoredContextCompactRequest {
+    pub session_id: String,
+}
+
+/// Recalculate one stored summary from explicitly selected occurrences.
+#[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema, JsonRpcRequest)]
+#[request(method = "_goose/unstable/session/context/recalculate", response = StoredContextCompactionResponse)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StoredContextRecalculateRequest {
+    pub session_id: String,
+    pub reference: String,
+    pub input_references: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_type: Option<StoredContextSummaryType>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum StoredContextSummaryType {
+    Conversation,
+    ToolPair,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, JsonRpcResponse)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredContextCompactionResponse {
+    pub session_id: String,
+    pub reference: String,
+    /// Ordered occurrences used by the successful native summarization attempt.
+    pub input_references: Vec<String>,
+}
+
 /// Atomically edit persisted context while its live native owner acknowledges pause.
 #[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema, JsonRpcRequest)]
 #[request(method = "_goose/unstable/session/context/edit", response = StoredContextEditResponse)]

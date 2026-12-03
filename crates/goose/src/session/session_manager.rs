@@ -2094,7 +2094,9 @@ impl SessionStorage {
             .bind(id)
             .fetch_optional(pool)
             .await?
-            .ok_or_else(|| anyhow::anyhow!("Session not found"))?;
+            .ok_or_else(|| {
+                anyhow::Error::new(StoredContextError::SessionNotFound).context("Session not found")
+            })?;
 
         if include_messages {
             let (conv, references) = self.get_conversation(&session.id).await?;
@@ -3442,6 +3444,23 @@ mod tests {
 
     const NUM_CONCURRENT_SESSIONS: i32 = 10;
     const GENERATED_SESSION_NAME: &str = "Generated session name";
+
+    #[tokio::test]
+    async fn missing_session_preserves_typed_diagnostic() {
+        let root = TempDir::new().unwrap();
+        let manager = SessionManager::new(root.path().to_path_buf());
+        for include_messages in [false, true] {
+            let error = manager
+                .get_session("missing", include_messages)
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), "Session not found");
+            assert!(matches!(
+                error.downcast_ref::<StoredContextError>(),
+                Some(StoredContextError::SessionNotFound)
+            ));
+        }
+    }
 
     async fn remove_message_order_for_old_schema(pool: &Pool<Sqlite>) {
         sqlx::query("DROP INDEX idx_messages_session_order")

@@ -450,6 +450,31 @@ export const zSessionControlResumeRequest_unstable = z.object({
 });
 
 /**
+ * Compact stored context while its live native owner acknowledges pause.
+ */
+export const zStoredContextCompactRequest_unstable = z.object({
+    sessionId: z.string()
+});
+
+export const zStoredContextCompactionResponse_unstable = z.object({
+    sessionId: z.string(),
+    reference: z.string(),
+    inputReferences: z.array(z.string())
+});
+
+export const zStoredContextSummaryType = z.enum(['conversation', 'toolPair']);
+
+/**
+ * Recalculate one stored summary from explicitly selected occurrences.
+ */
+export const zStoredContextRecalculateRequest_unstable = z.object({
+    sessionId: z.string(),
+    reference: z.string(),
+    inputReferences: z.array(z.string()),
+    summaryType: zStoredContextSummaryType.nullish()
+});
+
+/**
  * List stored message metadata without attaching the session or returning bodies.
  */
 export const zStoredContextMessagesListRequest_unstable = z.object({
@@ -2538,6 +2563,8 @@ export const zExtRequest = z.object({
             zSessionControlStatusRequest_unstable,
             zSessionControlPauseRequest_unstable,
             zSessionControlResumeRequest_unstable,
+            zStoredContextCompactRequest_unstable,
+            zStoredContextRecalculateRequest_unstable,
             zStoredContextMessagesListRequest_unstable,
             zStoredContextEditRequest_unstable,
             zStoredContextMessageReadRequest_unstable,
@@ -2661,6 +2688,7 @@ export const zExtResponse = z.union([
                 zAppsDeleteResponse_unstable,
                 zSteerSessionResponse_unstable,
                 zSessionControlResponse_unstable,
+                zStoredContextCompactionResponse_unstable,
                 zStoredContextMessagesListResponse_unstable,
                 zStoredContextEditResponse_unstable,
                 zStoredContextMessageReadResponse_unstable,

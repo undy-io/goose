@@ -1378,6 +1378,88 @@
       "x-side": "agent",
       "x-method": "_goose/unstable/session/control/resume"
     },
+    "StoredContextCompactRequest_unstable": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "description": "Compact stored context while its live native owner acknowledges pause.",
+      "x-side": "agent",
+      "x-method": "_goose/unstable/session/context/compact"
+    },
+    "StoredContextCompactionResponse_unstable": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "reference": {
+          "type": "string"
+        },
+        "inputReferences": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Ordered occurrences used by the successful native summarization attempt."
+        }
+      },
+      "required": [
+        "sessionId",
+        "reference",
+        "inputReferences"
+      ],
+      "x-side": "agent"
+    },
+    "StoredContextRecalculateRequest_unstable": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "reference": {
+          "type": "string"
+        },
+        "inputReferences": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "summaryType": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StoredContextSummaryType"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "sessionId",
+        "reference",
+        "inputReferences"
+      ],
+      "description": "Recalculate one stored summary from explicitly selected occurrences.",
+      "x-side": "agent",
+      "x-method": "_goose/unstable/session/context/recalculate"
+    },
+    "StoredContextSummaryType": {
+      "type": "string",
+      "enum": [
+        "conversation",
+        "toolPair"
+      ]
+    },
     "StoredContextMessagesListRequest_unstable": {
       "type": "object",
       "properties": {
@@ -7922,6 +8004,24 @@
                 {
                   "allOf": [
                     {
+                      "$ref": "#/$defs/StoredContextCompactRequest_unstable"
+                    }
+                  ],
+                  "description": "Params for _goose/unstable/session/context/compact",
+                  "title": "StoredContextCompactRequest_unstable"
+                },
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/$defs/StoredContextRecalculateRequest_unstable"
+                    }
+                  ],
+                  "description": "Params for _goose/unstable/session/context/recalculate",
+                  "title": "StoredContextRecalculateRequest_unstable"
+                },
+                {
+                  "allOf": [
+                    {
                       "$ref": "#/$defs/StoredContextMessagesListRequest_unstable"
                     }
                   ],
@@ -8954,6 +9054,14 @@
                         }
                       ],
                       "title": "SessionControlResponse_unstable"
+                    },
+                    {
+                      "allOf": [
+                        {
+                          "$ref": "#/$defs/StoredContextCompactionResponse_unstable"
+                        }
+                      ],
+                      "title": "StoredContextCompactionResponse_unstable"
                     },
                     {
                       "allOf": [

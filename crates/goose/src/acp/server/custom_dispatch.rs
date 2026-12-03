@@ -169,6 +169,22 @@ impl AcpConnection {
         self.on_session_control_resume(req)
     }
 
+    #[custom_method(StoredContextCompactRequest)]
+    async fn dispatch_compact_stored_context(
+        &self,
+        req: StoredContextCompactRequest,
+    ) -> Result<StoredContextCompactionResponse, agent_client_protocol::Error> {
+        self.on_compact_stored_context(req).await
+    }
+
+    #[custom_method(StoredContextRecalculateRequest)]
+    async fn dispatch_recalculate_stored_summary(
+        &self,
+        req: StoredContextRecalculateRequest,
+    ) -> Result<StoredContextCompactionResponse, agent_client_protocol::Error> {
+        self.on_recalculate_stored_summary(req).await
+    }
+
     #[custom_method(StoredContextMessagesListRequest)]
     async fn dispatch_list_stored_context_messages(
         &self,

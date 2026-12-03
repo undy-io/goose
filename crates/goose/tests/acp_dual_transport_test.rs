@@ -95,33 +95,68 @@ fn http_controls_the_live_stdio_run_without_taking_its_attachment() {
             let entered = Arc::new(Notify::new());
             let release = Arc::new(Notify::new());
             let requests = Arc::new(AtomicUsize::new(0));
+            let management_requests = Arc::new(AtomicUsize::new(0));
             let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let provider_url = format!("http://{}", provider.local_addr().unwrap());
             let route = post({
                 let entered = entered.clone();
                 let release = release.clone();
                 let requests = requests.clone();
+                let management_requests = management_requests.clone();
                 move |Json(body): Json<Value>| {
                     let entered = entered.clone();
                     let release = release.clone();
                     let requests = requests.clone();
+                    let management_requests = management_requests.clone();
                     async move {
-                        let request = requests.fetch_add(1, Ordering::SeqCst);
-                        let reply = if request == 0 {
-                            assert!(body.to_string().contains("start work"));
-                            entered.notify_one();
-                            release.notified().await;
-                            include_str!("acp_test_data/openai_steer_first.txt")
-                        } else {
-                            assert!(body.to_string().contains("steer through HTTP"));
-                            assert!(!body.to_string().contains("must not be queued"));
-                            if request == 1 {
-                                assert!(body.to_string().contains("edited through HTTP"));
-                                assert!(body.to_string().contains("HTTP instructions"));
+                        let messages = body["messages"].as_array().unwrap();
+                        let is_management = messages.len() == 2
+                            && messages[0]["role"] == "system"
+                            && messages[0]["content"].as_str().is_some_and(|text|
+                                text.contains("edited through HTTP") && text.contains("first response"))
+                            && messages[1]["role"] == "user"
+                            && messages[1]["content"] == "Please summarize the conversation history provided in the system prompt."
+                            && body.get("tools").is_none()
+                            && body.get("tool_choice").is_none();
+                        let text = body.to_string();
+                        let reply = if is_management {
+                            match management_requests.fetch_add(1, Ordering::SeqCst) {
+                                0 => include_str!("acp_test_data/openai_context_compact.txt"),
+                                1 => include_str!("acp_test_data/openai_context_recalculate.txt"),
+                                extra => panic!("unexpected management request {extra}: {body}"),
                             }
-                            if request == 2 { entered.notify_one(); }
-                            release.notified().await;
-                            include_str!("acp_test_data/openai_steer_second.txt")
+                        } else {
+                            assert!(!text.contains("must not be queued"));
+                            match requests.fetch_add(1, Ordering::SeqCst) {
+                                0 => {
+                                    assert!(text.contains("start work"));
+                                    entered.notify_one();
+                                    release.notified().await;
+                                    include_str!("acp_test_data/openai_steer_first.txt")
+                                }
+                                1 => {
+                                    assert!(!text.contains("steer through HTTP"));
+                                    assert!(text.contains("recalculated HTTP summary"));
+                                    assert!(text.contains("edited through HTTP"));
+                                    assert!(text.contains("HTTP instructions"));
+                                    entered.notify_one();
+                                    release.notified().await;
+                                    include_str!("acp_test_data/openai_context_continued_task.txt")
+                                }
+                                2 => {
+                                    assert!(text.contains("steer through HTTP"));
+                                    assert!(text.contains("recalculated HTTP summary"));
+                                    assert!(text.contains("HTTP instructions"));
+                                    include_str!("acp_test_data/openai_steer_second.txt")
+                                }
+                                3 => {
+                                    assert!(text.contains("start work again"));
+                                    entered.notify_one();
+                                    release.notified().await;
+                                    include_str!("acp_test_data/openai_steer_second.txt")
+                                }
+                                extra => panic!("unexpected ordinary request {extra}: {body}"),
+                            }
                         };
                         ([("content-type", "text/event-stream")], reply)
                     }
@@ -385,16 +420,49 @@ fn http_controls_the_live_stdio_run_without_taking_its_attachment() {
                 json!({"sessionId":session, "reference":prompt["reference"]})).await;
             let edited = response(&mut output, 80).await;
             assert_eq!(edited["message"]["content"][0]["text"], "edited through HTTP");
+            let compacted = http_request(
+                request.try_clone().unwrap(), &mut stream, 27,
+                "_goose/unstable/session/context/compact", params.clone(),
+            ).await;
+            assert!(compacted.get("error").is_none(), "{compacted}");
+            let compacted = &compacted["result"];
+            let summary_reference = compacted["reference"].as_str().unwrap();
+            assert_eq!(summary_reference.parse::<i64>().unwrap().to_string(), summary_reference);
+            send(&mut input, 81, "_goose/unstable/session/context/messages/read",
+                json!({"sessionId":session, "reference":summary_reference})).await;
+            let before = response(&mut output, 81).await;
+            assert_eq!(before["reference"], summary_reference);
+            assert!(before["message"]["content"].to_string().contains("compacted HTTP summary"));
+            let summary_id = before["message"]["id"].as_str().unwrap().to_owned();
+            let recalculated = http_request(
+                request.try_clone().unwrap(), &mut stream, 28,
+                "_goose/unstable/session/context/recalculate", json!({
+                    "sessionId":session, "reference":summary_reference,
+                    "inputReferences":compacted["inputReferences"],
+                }),
+            ).await;
+            assert!(recalculated.get("error").is_none(), "{recalculated}");
+            assert_eq!(recalculated["result"]["reference"], summary_reference);
+            send(&mut input, 82, "_goose/unstable/session/context/messages/read",
+                json!({"sessionId":session, "reference":summary_reference})).await;
+            let after = response(&mut output, 82).await;
+            assert_eq!(after["reference"], summary_reference);
+            assert_eq!(after["message"]["id"], summary_id);
+            assert!(after["message"]["content"].to_string().contains("recalculated HTTP summary"));
             let status = http_request(
                 request.try_clone().unwrap(), &mut stream, 26,
                 "_goose/unstable/session/control/status", params.clone(),
             ).await;
             assert_eq!(status["result"]["phase"], "paused");
+            assert_eq!(status["result"]["activeRunId"], run);
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
+            assert_eq!(management_requests.load(Ordering::SeqCst), 2);
             let resumed = http_request(
                 request, &mut stream, 7,
                 "_goose/unstable/session/control/resume", params,
             ).await;
             assert_eq!(resumed["result"]["phase"], "running", "{resumed}");
+            entered.notified().await;
             let closed = client
                 .delete(&endpoint)
                 .header("X-Secret-Key", SECRET)
@@ -407,7 +475,7 @@ fn http_controls_the_live_stdio_run_without_taking_its_attachment() {
             release.notify_one();
 
             let mut text = String::new();
-            let mut saw_steer = false;
+            let mut steer_notifications = 0;
             loop {
                 let update = next(&mut output).await;
                 let content = &update["params"]["update"];
@@ -417,16 +485,18 @@ fn http_controls_the_live_stdio_run_without_taking_its_attachment() {
                 if content["sessionUpdate"] == "user_message_chunk"
                     && content["_meta"]["goose"]["messageId"] == message
                 {
-                    saw_steer = true;
+                    steer_notifications += 1;
                 }
                 if update["id"] == 3 {
                     assert_eq!(update["result"]["stopReason"], "end_turn", "{update}");
                     break;
                 }
             }
-            assert!(saw_steer, "stdio did not receive its steer notification");
+            assert_eq!(steer_notifications, 1, "stdio must receive its steer exactly once");
+            assert!(text.contains("continued copied task"), "{text}");
             assert!(text.contains("saw steer"), "{text}");
-            assert_eq!(requests.load(Ordering::SeqCst), 2);
+            assert_eq!(requests.load(Ordering::SeqCst), 3);
+            assert_eq!(management_requests.load(Ordering::SeqCst), 2);
             send(&mut input, 4, "session/list", json!({})).await;
             response(&mut output, 4).await;
             #[cfg(unix)]
@@ -503,7 +573,8 @@ fn http_controls_the_live_stdio_run_without_taking_its_attachment() {
                 let status = response(&mut output, 8).await;
                 assert_eq!(status["phase"], "pausing");
                 assert!(status.get("activeRunId").unwrap().is_null());
-                assert_eq!(requests.load(Ordering::SeqCst), 3);
+                assert_eq!(requests.load(Ordering::SeqCst), 4);
+                assert_eq!(management_requests.load(Ordering::SeqCst), 2);
                 let history = goose::session::SessionManager::new(Paths::data_dir())
                     .get_session(&session, true).await.unwrap().conversation.unwrap();
                 assert!(!history.messages().iter().any(|message| message.as_concat_text() == "unsafe retry"));

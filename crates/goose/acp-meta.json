@@ -81,6 +81,16 @@
       "responseType": "SessionControlResponse_unstable"
     },
     {
+      "method": "_goose/unstable/session/context/compact",
+      "requestType": "StoredContextCompactRequest_unstable",
+      "responseType": "StoredContextCompactionResponse_unstable"
+    },
+    {
+      "method": "_goose/unstable/session/context/recalculate",
+      "requestType": "StoredContextRecalculateRequest_unstable",
+      "responseType": "StoredContextCompactionResponse_unstable"
+    },
+    {
       "method": "_goose/unstable/session/context/messages/list",
       "requestType": "StoredContextMessagesListRequest_unstable",
       "responseType": "StoredContextMessagesListResponse_unstable"

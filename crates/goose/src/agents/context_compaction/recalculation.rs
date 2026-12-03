@@ -13,7 +13,7 @@ pub enum SummaryAlgorithm {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(super) enum RecalculationError {
+pub(crate) enum RecalculationError {
     #[error("summary recalculation refused: {0}")]
     Target(String),
     #[error("summary recalculation requires one nonempty generated text block")]

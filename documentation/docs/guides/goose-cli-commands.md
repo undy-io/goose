@@ -895,7 +895,41 @@ load/reconfiguration after edit completion, including after a lost response. Edi
 does not recalculate summaries, roll back external effects or provide immutable
 reads.
 
-The internal Rust service `compact_stored_context` supports whole-context
+Two private ACP requests expose native paused summarization:
+
+```text
+_goose/unstable/session/context/compact
+_goose/unstable/session/context/recalculate
+```
+
+Both require `sessionId`. Recalculation also requires `reference` and an
+`inputReferences` array in source order. Its optional `summaryType` is
+`conversation` or `toolPair`; omission or null selects native determination.
+An empty input array reaches native eligibility checks. Unknown request fields
+are rejected. Both return `sessionId`, the canonical summary `reference` and
+the actual successful `inputReferences`, which can differ after native retries.
+Inspect the result using the stored-message read request.
+
+Typed decoding precedes native admission. The session must already be owned,
+healthy and acknowledged paused; these handlers never open or attach it.
+Control refusal precedes storage/reference validation. Invalid reference syntax
+or duplicate inputs is Invalid Parameters; missing stored resources are Resource
+Not Found with the native resource URI when known. Control, pending-work,
+provider-owned-context, source-eligibility and target/layout refusals are Invalid
+Request. Provider, corruption, unusable generated output and publication failures
+are Internal Error. Invalid Request does not imply that no call was billed:
+retry-to-empty source refusal follows recording the completed call's usage.
+Unknown publication
+settlement stays Internal Error even when its cause is a missing resource; its
+data retains the primary cause and any independent cleanup diagnostic.
+
+Native ownership can outlive the last ACP attachment: a requested pause can
+retain its control after `session/close`. A later explicit management request
+can recreate provider resources and incur usage. Closing an attachment does
+not revoke that retained management ownership. Finish management before the
+final close when resource release is intended.
+
+The native service `compact_stored_context` supports whole-context
 compaction at an acknowledged healthy pause. It uses native automatic-style
 summary, continuation, task-copy and turn-context preservation. Open internal
 tool calls refuse compaction in the native kickoff scope, or the whole history
@@ -911,14 +945,16 @@ ordered summarizer input references, leaves pause requested and retains
 confirmation caches. It runs no ordinary agent step, hooks or tools.
 Session opening and confirmation submission wait for the operation, including
 its provider call, under the existing lifetime/submission locks.
+Connection cleanup detaches sessions sequentially; an admitted operation can
+also delay detaching that connection's other sessions until it settles.
 
 Billable summarization usage is recorded independently before publication.
 The summary, visibility changes and prepared retained-context usage publish in
 one transaction. Confirmed rollback preserves healthy pause and the billable
 record; unknown publication settlement or abandoned ownership retains incomplete
-settlement until process replacement. This internal service adds no ACP method.
+settlement until process replacement.
 
-The internal Rust service `recalculate_stored_summary` replaces one recognized
+The native service `recalculate_stored_summary` replaces one recognized
 stored summary using explicitly selected occurrence references in caller order.
 It shares paused admission and settlement with whole-context compaction; status
 reports `summary recalculation in progress`. Only the target is rewritten; other
@@ -933,7 +969,7 @@ The receipt lists only inputs used by
 the successful summarization attempt, including after native retry filtering.
 
 Valid stored lineage determines the algorithm; exact native continuation text
-identifies legacy conversation summaries. An explicit `SummaryAlgorithm` resolves
+identifies legacy conversation summaries. An explicit `summaryType` resolves
 otherwise unknown marked summaries, but cannot override known evidence or make
 an ordinary message eligible. Tool-pair recalculation requires two whole messages
 covering the same nonempty projected request/response ID set, including parallel
@@ -955,10 +991,16 @@ fields, and session retained-context usage/activity change. Recorded input
 references remain mutable occurrence references rather than frozen source copies.
 The billable call is recorded before output-shape validation and publication;
 an unusable generated result or confirmed rollback retains healthy pause and its
-billable record. This service also adds no ACP method.
+billable record.
 Retained-context usage is a message-only estimate, excluding system prompt and
 tool schemas. Tool-pair billing uses provider counters, which may be absent;
 native recording then contributes zero for those missing counters.
+
+On resume, native continuation can infer on the copied task before delivering
+an already accepted queued steer. Compaction does not complete the owning run
+or change its ACP attachment. One trusted management client owns sequencing
+and safe repetition after a lost response. These source interfaces do not select
+or deploy a fork; installed delivery remains a separate gate.
 
 :::info
 This command is automatically invoked by ACP-compatible clients and is not typically run directly by users. The client manages the lifecycle of the `goose acp` process. See [Set up goose in Zed](/docs/guides/zed) for an editor setup example, or [Build an app with goose](/docs/gdk/acp) to create your own client.

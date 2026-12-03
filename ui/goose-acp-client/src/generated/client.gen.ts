@@ -184,6 +184,8 @@ import type {
   SetToolPermissionsResponse_unstable,
   SteerSessionRequest_unstable,
   SteerSessionResponse_unstable,
+  StoredContextCompactRequest_unstable,
+  StoredContextCompactionResponse_unstable,
   StoredContextEditRequest_unstable,
   StoredContextEditResponse_unstable,
   StoredContextInstructionsReadRequest_unstable,
@@ -192,6 +194,7 @@ import type {
   StoredContextMessageReadResponse_unstable,
   StoredContextMessagesListRequest_unstable,
   StoredContextMessagesListResponse_unstable,
+  StoredContextRecalculateRequest_unstable,
   TruncateSessionConversationRequest_unstable,
   UnarchiveSessionRequest_unstable,
   UnpauseScheduleRequest_unstable,
@@ -278,6 +281,7 @@ import {
   zSessionControlResponse_unstable,
   zSetToolPermissionsResponse_unstable,
   zSteerSessionResponse_unstable,
+  zStoredContextCompactionResponse_unstable,
   zStoredContextEditResponse_unstable,
   zStoredContextInstructionsReadResponse_unstable,
   zStoredContextMessageReadResponse_unstable,
@@ -442,6 +446,30 @@ export class GooseExtClient {
     return zSessionControlResponse_unstable.parse(
       raw,
     ) as SessionControlResponse_unstable;
+  }
+
+  async sessionContextCompact_unstable(
+    params: StoredContextCompactRequest_unstable,
+  ): Promise<StoredContextCompactionResponse_unstable> {
+    const raw = await this.conn.request(
+      "_goose/unstable/session/context/compact",
+      params,
+    );
+    return zStoredContextCompactionResponse_unstable.parse(
+      raw,
+    ) as StoredContextCompactionResponse_unstable;
+  }
+
+  async sessionContextRecalculate_unstable(
+    params: StoredContextRecalculateRequest_unstable,
+  ): Promise<StoredContextCompactionResponse_unstable> {
+    const raw = await this.conn.request(
+      "_goose/unstable/session/context/recalculate",
+      params,
+    );
+    return zStoredContextCompactionResponse_unstable.parse(
+      raw,
+    ) as StoredContextCompactionResponse_unstable;
   }
 
   async sessionContextMessagesList_unstable(

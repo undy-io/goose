@@ -19,8 +19,9 @@ use crate::session::{
 };
 
 mod recalculation;
+pub(crate) use recalculation::RecalculationError;
 pub use recalculation::SummaryAlgorithm;
-use recalculation::{RecalculationError, SummaryTarget};
+use recalculation::SummaryTarget;
 
 enum CompactionOperation {
     Compact,

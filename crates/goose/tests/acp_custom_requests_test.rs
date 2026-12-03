@@ -1544,6 +1544,354 @@ fn stored_context_edit_wire_shape_matches_its_schema() {
 }
 
 #[test]
+fn stored_context_compaction_wire_shapes_match_their_schemas() {
+    use goose_sdk_types::custom_requests::{
+        StoredContextCompactRequest, StoredContextCompactionResponse,
+        StoredContextRecalculateRequest, StoredContextSummaryType,
+    };
+    use serde_json::json;
+    for invalid in [json!({}), json!({"sessionId":"s", "extra":true})] {
+        assert!(serde_json::from_value::<StoredContextCompactRequest>(invalid).is_err());
+    }
+    let request = json!({"sessionId":"s", "reference":"2", "inputReferences":[]});
+    for summary_type in [
+        None,
+        Some(json!(null)),
+        Some(json!("conversation")),
+        Some(json!("toolPair")),
+    ] {
+        let mut value = request.clone();
+        if let Some(summary_type) = summary_type {
+            value["summaryType"] = summary_type;
+        }
+        let decoded: StoredContextRecalculateRequest = serde_json::from_value(value).unwrap();
+        assert!(decoded.input_references.is_empty());
+    }
+    for field in ["sessionId", "reference", "inputReferences"] {
+        let mut value = request.clone();
+        value.as_object_mut().unwrap().remove(field);
+        assert!(serde_json::from_value::<StoredContextRecalculateRequest>(value).is_err());
+    }
+    for (field, value) in [
+        ("inputReferences", json!(null)),
+        ("summaryType", json!("unknown")),
+        ("extra", json!(true)),
+    ] {
+        let mut invalid = request.clone();
+        invalid[field] = value;
+        assert!(serde_json::from_value::<StoredContextRecalculateRequest>(invalid).is_err());
+    }
+    assert_eq!(
+        serde_json::to_value(StoredContextSummaryType::Conversation).unwrap(),
+        "conversation"
+    );
+    assert_eq!(
+        serde_json::to_value(StoredContextSummaryType::ToolPair).unwrap(),
+        "toolPair"
+    );
+    for schema in [
+        serde_json::to_value(schemars::schema_for!(StoredContextCompactRequest)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(StoredContextRecalculateRequest)).unwrap(),
+    ] {
+        assert_eq!(schema["additionalProperties"], false);
+    }
+    let schema =
+        serde_json::to_value(schemars::schema_for!(StoredContextRecalculateRequest)).unwrap();
+    assert!(schema["required"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("inputReferences")));
+    assert!(!schema["required"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("summaryType")));
+    let receipt = json!({"sessionId":"s", "reference":"7", "inputReferences":["1", "4"]});
+    let decoded: StoredContextCompactionResponse = serde_json::from_value(receipt.clone()).unwrap();
+    assert_eq!(serde_json::to_value(decoded).unwrap(), receipt);
+}
+
+#[test]
+#[serial]
+fn test_stored_context_compaction_and_recalculation_through_stdio() {
+    write_acp_global_config(&format!(
+        "{DEFAULT_ACP_TEST_CONFIG}GOOSE_TOOL_PAIR_SUMMARIZATION: false\n"
+    ));
+    run_test(async {
+        use agent_client_protocol::ErrorCode;
+        use goose::conversation::message::Message;
+        use goose::session::session_manager::{DB_NAME, SESSIONS_FOLDER};
+        use goose::session::SessionManager;
+        use serde_json::json;
+        let root = tempfile::tempdir().unwrap();
+        let manager = SessionManager::new(root.path().to_owned());
+        let summarize = "Please summarize the conversation history provided in the system prompt.";
+        let openai = OpenAiFixture::new(
+            vec![
+                (
+                    summarize.into(),
+                    include_str!("acp_test_data/openai_context_compact.txt"),
+                ),
+                (
+                    summarize.into(),
+                    include_str!("acp_test_data/openai_context_recalculate.txt"),
+                ),
+                (
+                    summarize.into(),
+                    "status:401 {\"error\":{\"message\":\"management-provider-failure\"}}",
+                ),
+            ],
+            Arc::new(IgnoreSessionId),
+        )
+        .await;
+        let mut conn = AcpServerConnection::new(
+            TestConnectionConfig {
+                data_root: root.path().to_owned(),
+                platform_tools_enabled: false,
+                disable_session_naming: true,
+                ..Default::default()
+            },
+            openai,
+        )
+        .await;
+        let SessionData { session, .. } = conn.new_session().await.unwrap();
+        let id = session.session_id().0.to_string();
+        for message in [
+            Message::user().with_text("retained task"),
+            Message::assistant().with_text("retained answer"),
+        ] {
+            manager.add_message(&id, &message).await.unwrap();
+        }
+        let original = manager
+            .list_stored_messages(&id, None, 100)
+            .await
+            .unwrap()
+            .messages;
+        let compact = "_goose/unstable/session/context/compact";
+        let recalculate = "_goose/unstable/session/context/recalculate";
+        let read = "_goose/unstable/session/context/messages/read";
+        assert_eq!(
+            send_custom(conn.cx(), compact, json!({"sessionId":id}))
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidRequest
+        );
+        send_custom(
+            conn.cx(),
+            "_goose/unstable/session/control/pause",
+            json!({"sessionId":id}),
+        )
+        .await
+        .unwrap();
+        let receipt = send_custom(conn.cx(), compact, json!({"sessionId":id}))
+            .await
+            .unwrap();
+        assert_eq!(receipt["sessionId"], id);
+        assert_eq!(
+            receipt["inputReferences"],
+            json!(original
+                .iter()
+                .map(|row| &row.reference)
+                .collect::<Vec<_>>())
+        );
+        let reference = receipt["reference"].as_str().unwrap();
+        assert_eq!(reference.parse::<i64>().unwrap().to_string(), reference);
+        let before = send_custom(
+            conn.cx(),
+            read,
+            json!({"sessionId":id, "reference":reference}),
+        )
+        .await
+        .unwrap();
+        assert!(before["message"]["id"].is_string());
+        let inputs = receipt["inputReferences"].clone();
+        let request = json!({"sessionId":id, "reference":reference, "inputReferences":inputs, "summaryType":null});
+        let revised = send_custom(conn.cx(), recalculate, request.clone())
+            .await
+            .unwrap();
+        assert_eq!(revised, receipt);
+        let after = send_custom(
+            conn.cx(),
+            read,
+            json!({"sessionId":id, "reference":reference}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(after["reference"], before["reference"]);
+        assert_eq!(after["message"]["id"], before["message"]["id"]);
+        assert!(after["message"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("recalculated HTTP summary"));
+        for (field, value, code, uri) in [
+            ("reference", json!("bad"), ErrorCode::InvalidParams, None),
+            (
+                "inputReferences",
+                json!([
+                    original[0].reference,
+                    format!("00{}", original[0].reference)
+                ]),
+                ErrorCode::InvalidParams,
+                None,
+            ),
+            (
+                "reference",
+                json!("999999"),
+                ErrorCode::ResourceNotFound,
+                Some("999999"),
+            ),
+            (
+                "inputReferences",
+                json!(["999998"]),
+                ErrorCode::ResourceNotFound,
+                Some("999998"),
+            ),
+            (
+                "reference",
+                json!(original[0].reference),
+                ErrorCode::InvalidRequest,
+                None,
+            ),
+        ] {
+            let mut invalid = request.clone();
+            invalid[field] = value;
+            let error = send_custom(conn.cx(), recalculate, invalid)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, code, "{error}");
+            if let Some(uri) = uri {
+                assert_eq!(error.data, Some(json!({"uri":uri})));
+            }
+        }
+        let provider_error = send_custom(conn.cx(), recalculate, request.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(provider_error.code, ErrorCode::InternalError);
+        assert!(
+            provider_error
+                .to_string()
+                .contains("management-provider-failure"),
+            "{provider_error:?}"
+        );
+        let pool = sqlx::SqlitePool::connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(root.path().join(SESSIONS_FOLDER).join(DB_NAME)),
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE messages SET content_json = 'invalid JSON' WHERE id = ?")
+            .bind(&original[0].reference)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            send_custom(conn.cx(), recalculate, request)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::InternalError
+        );
+        pool.close().await;
+        let status = send_custom(
+            conn.cx(),
+            "_goose/unstable/session/control/status",
+            json!({"sessionId":id}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status["phase"], "paused");
+        manager.delete_session(&id).await.unwrap();
+        let missing = send_custom(conn.cx(), compact, json!({"sessionId":id}))
+            .await
+            .unwrap_err();
+        assert_eq!(missing.code, ErrorCode::ResourceNotFound);
+        assert_eq!(missing.data, Some(json!({"uri":id})));
+    });
+}
+
+#[test]
+#[serial]
+fn test_compaction_early_refusals_do_not_activate_stored_sessions() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    write_acp_global_config(&format!(
+        "{DEFAULT_ACP_TEST_CONFIG}GOOSE_TOOL_PAIR_SUMMARIZATION: false\n"
+    ));
+    run_test(async {
+        use agent_client_protocol::ErrorCode;
+        use serde_json::json;
+        let root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let stored = seed_policy_session(root.path(), cwd.path()).await;
+        let activations = Arc::new(AtomicUsize::new(0));
+        let observed = activations.clone();
+        let mut conn = AcpServerConnection::new(
+            TestConnectionConfig {
+                data_root: root.path().to_owned(),
+                platform_tools_enabled: false,
+                provider_factory: Some(Arc::new(move |name| {
+                    observed.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(async move {
+                        Ok(Arc::new(MockProvider {
+                            name,
+                            recommended_models: vec![],
+                            supported_models: Ok(vec![]),
+                        }) as Arc<dyn Provider>)
+                    })
+                })),
+                ..Default::default()
+            },
+            OpenAiFixture::new(vec![], Arc::new(IgnoreSessionId)).await,
+        )
+        .await;
+        for id in [&stored.id, "not-stored"] {
+            for (method, params) in [
+                (
+                    "_goose/unstable/session/context/compact",
+                    json!({"sessionId":id}),
+                ),
+                (
+                    "_goose/unstable/session/context/recalculate",
+                    json!({"sessionId":id, "reference":"bad", "inputReferences":[]}),
+                ),
+            ] {
+                let error = send_custom(conn.cx(), method, params).await.unwrap_err();
+                assert_eq!(error.code, ErrorCode::InvalidRequest);
+                assert!(error.to_string().contains("not owned by the live runtime"));
+            }
+            assert!(send_custom(
+                conn.cx(),
+                "_goose/unstable/session/control/status",
+                json!({"sessionId":id})
+            )
+            .await
+            .is_err());
+        }
+        assert_eq!(activations.load(Ordering::SeqCst), 0);
+        let SessionData { session, .. } = conn.new_session().await.unwrap();
+        let before = activations.load(Ordering::SeqCst);
+        for (method, params) in [
+            (
+                "_goose/unstable/session/context/compact",
+                json!({"sessionId":session.session_id().0}),
+            ),
+            (
+                "_goose/unstable/session/context/recalculate",
+                json!({"sessionId":session.session_id().0, "reference":"bad", "inputReferences":[]}),
+            ),
+        ] {
+            assert_eq!(
+                send_custom(conn.cx(), method, params)
+                    .await
+                    .unwrap_err()
+                    .code,
+                ErrorCode::InvalidRequest
+            );
+        }
+        assert_eq!(activations.load(Ordering::SeqCst), before);
+    });
+}
+
+#[test]
 #[serial]
 fn test_stored_context_edits_round_trip_and_rollback_through_stdio() {
     write_acp_global_config(DEFAULT_ACP_TEST_CONFIG);
