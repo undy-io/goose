@@ -13,10 +13,7 @@ impl AcpConnection {
             if <StoredContextEditRequest as agent_client_protocol::JsonRpcMessage>::matches_method(
                 method,
             ) {
-                let req = serde_json::from_value(params).map_err(|_| {
-                    agent_client_protocol::Error::invalid_params()
-                        .data("invalid context edit request")
-                })?;
+                let req = stored_context::parse_edit_request(params)?;
                 let result = self.on_edit_stored_context(req).await?;
                 return serde_json::to_value(result)
                     .map_err(|_| agent_client_protocol::Error::internal_error());

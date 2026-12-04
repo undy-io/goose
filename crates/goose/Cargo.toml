@@ -100,7 +100,12 @@ portable-default = [
 platform-apps = []
 chat-recall = []
 scheduler = ["dep:tokio-cron-scheduler"]
-acp-http = ["dep:agent-client-protocol-http"]
+acp-http = [
+    "dep:agent-client-protocol-http",
+    "rmcp/server",
+    "rmcp/macros",
+    "rmcp/transport-streamable-http-server",
+]
 
 [lints]
 workspace = true

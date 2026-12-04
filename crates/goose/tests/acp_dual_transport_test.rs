@@ -13,6 +13,11 @@ use goose::acp::server::{serve_with_http, AcpBuiltinSelection};
 use goose::acp::server_factory::{AcpServer, AcpServerFactoryConfig};
 use goose::agents::GoosePlatform;
 use goose::config::paths::Paths;
+use rmcp::model::{CallToolRequestParams, ProtocolVersion};
+use rmcp::service::{ClientLifecycleMode, ClientServiceExt};
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rmcp::transport::StreamableHttpClientTransport;
+use rmcp::{Peer, RoleClient};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -84,6 +89,23 @@ async fn http_request(
         accepted.text().await.unwrap(),
     );
     http_response(stream, id).await
+}
+
+async fn mcp_request(client: &Peer<RoleClient>, name: &'static str, arguments: Value) -> Value {
+    let result = client
+        .call_tool(
+            CallToolRequestParams::new(name).with_arguments(arguments.as_object().unwrap().clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.is_error, Some(false), "{result:?}");
+    let value = result.structured_content.unwrap();
+    assert_eq!(result.content.len(), 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&result.content[0].as_text().unwrap().text).unwrap(),
+        value
+    );
+    value
 }
 
 #[test]
@@ -213,6 +235,7 @@ fn http_controls_the_live_stdio_run_without_taking_its_attachment() {
             );
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let endpoint = format!("http://{}/acp", listener.local_addr().unwrap());
+            let mcp_endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
             let (mut input, server_input) = tokio::io::duplex(64 * 1024);
             let (server_output, output) = tokio::io::duplex(64 * 1024);
             let owner = AbortOnDropHandle::new(tokio::spawn(serve_with_http(
@@ -255,6 +278,19 @@ fn http_controls_the_live_stdio_run_without_taking_its_attachment() {
             entered.notified().await;
 
             let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let management = ().serve_with_lifecycle(
+                StreamableHttpClientTransport::with_client(
+                    client.clone(),
+                    StreamableHttpClientTransportConfig::with_uri(mcp_endpoint).custom_headers(
+                        [(reqwest::header::HeaderName::from_static("x-secret-key"),
+                            reqwest::header::HeaderValue::from_static(SECRET))].into(),
+                    ),
+                ),
+                ClientLifecycleMode::Discover { preferred_versions: vec![ProtocolVersion::LATEST] },
+            ).await.unwrap();
+            assert_eq!(management.peer_info().unwrap().protocol_version, ProtocolVersion::LATEST);
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
+            assert_eq!(management_requests.load(Ordering::SeqCst), 0);
             let initialized = client
                 .post(&endpoint)
                 .header("X-Secret-Key", SECRET)
@@ -314,6 +350,10 @@ fn http_controls_the_live_stdio_run_without_taking_its_attachment() {
             ).await;
             assert!(body.get("error").is_none(), "{body}");
             assert_eq!(body["result"]["message"]["content"][0]["text"], "start work");
+            assert_eq!(mcp_request(&management, "context_messages_list", params.clone()).await,
+                inspected["result"]);
+            assert_eq!(mcp_request(&management, "context_message_read",
+                json!({"sessionId":session, "reference":prompt["reference"]})).await, body["result"]);
             assert_eq!(requests.load(Ordering::SeqCst), 1);
             let manager = goose::session::SessionManager::new(Paths::data_dir());
             let child = manager.create_session(
@@ -376,12 +416,9 @@ fn http_controls_the_live_stdio_run_without_taking_its_attachment() {
             ).await;
             assert!(missing.get("error").is_some(), "{missing}");
             drop(missing_stream);
-            let paused = http_request(
-                request.try_clone().unwrap(), &mut stream, 4,
-                "_goose/unstable/session/control/pause", params.clone(),
-            ).await;
-            assert_eq!(paused["result"]["phase"], "pausing", "{paused}");
-            assert_eq!(paused["result"]["activeRunId"], run);
+            let paused = mcp_request(&management, "session_pause", params.clone()).await;
+            assert_eq!(paused["phase"], "pausing", "{paused}");
+            assert_eq!(paused["activeRunId"], run);
             let rejected = http_request(
                 request.try_clone().unwrap(), &mut stream, 5,
                 "_goose/unstable/session/steer", json!({
@@ -392,19 +429,15 @@ fn http_controls_the_live_stdio_run_without_taking_its_attachment() {
             assert!(rejected.get("error").is_some(), "{rejected}");
             release.notify_one();
             loop {
-                let status = http_request(
-                    request.try_clone().unwrap(), &mut stream, 6,
-                    "_goose/unstable/session/control/status", params.clone(),
-                ).await;
-                assert_eq!(status["result"]["activeRunId"], run, "{status}");
-                if status["result"]["phase"] == "paused" { break; }
-                assert_eq!(status["result"]["phase"], "pausing", "{status}");
+                let status = mcp_request(&management, "session_status", params.clone()).await;
+                assert_eq!(status["activeRunId"], run, "{status}");
+                if status["phase"] == "paused" { break; }
+                assert_eq!(status["phase"], "pausing", "{status}");
                 tokio::task::yield_now().await;
             }
             assert_eq!(requests.load(Ordering::SeqCst), 1);
-            let edit = http_request(
-                request.try_clone().unwrap(), &mut stream, 25,
-                "_goose/unstable/session/context/edit", json!({
+            let edit = mcp_request(
+                &management, "context_edit", json!({
                     "sessionId":session, "operations":[{"op":"replace",
                         "reference":prompt["reference"], "message":{
                             "role":"user", "content":[{"type":"text", "text":"edited through HTTP"}],
@@ -414,18 +447,15 @@ fn http_controls_the_live_stdio_run_without_taking_its_attachment() {
                         "systemPromptExtras":[{"key":"http", "text":"HTTP instructions"}]}
                 }),
             ).await;
-            assert!(edit.get("error").is_none(), "{edit}");
-            assert_eq!(edit["result"]["results"], json!([{"reference":prompt["reference"]}]));
+            assert_eq!(edit["results"], json!([{"reference":prompt["reference"]}]));
+            assert_eq!(mcp_request(&management, "context_instructions_read", params.clone()).await,
+                json!({"sessionId":session, "systemPromptOverride":null,
+                    "systemPromptExtras":[{"key":"http", "text":"HTTP instructions"}]}));
             send(&mut input, 80, "_goose/unstable/session/context/messages/read",
                 json!({"sessionId":session, "reference":prompt["reference"]})).await;
             let edited = response(&mut output, 80).await;
             assert_eq!(edited["message"]["content"][0]["text"], "edited through HTTP");
-            let compacted = http_request(
-                request.try_clone().unwrap(), &mut stream, 27,
-                "_goose/unstable/session/context/compact", params.clone(),
-            ).await;
-            assert!(compacted.get("error").is_none(), "{compacted}");
-            let compacted = &compacted["result"];
+            let compacted = mcp_request(&management, "context_compact", params.clone()).await;
             let summary_reference = compacted["reference"].as_str().unwrap();
             assert_eq!(summary_reference.parse::<i64>().unwrap().to_string(), summary_reference);
             send(&mut input, 81, "_goose/unstable/session/context/messages/read",
@@ -434,34 +464,26 @@ fn http_controls_the_live_stdio_run_without_taking_its_attachment() {
             assert_eq!(before["reference"], summary_reference);
             assert!(before["message"]["content"].to_string().contains("compacted HTTP summary"));
             let summary_id = before["message"]["id"].as_str().unwrap().to_owned();
-            let recalculated = http_request(
-                request.try_clone().unwrap(), &mut stream, 28,
-                "_goose/unstable/session/context/recalculate", json!({
+            let recalculated = mcp_request(
+                &management, "context_recalculate", json!({
                     "sessionId":session, "reference":summary_reference,
                     "inputReferences":compacted["inputReferences"],
                 }),
             ).await;
-            assert!(recalculated.get("error").is_none(), "{recalculated}");
-            assert_eq!(recalculated["result"]["reference"], summary_reference);
+            assert_eq!(recalculated["reference"], summary_reference);
             send(&mut input, 82, "_goose/unstable/session/context/messages/read",
                 json!({"sessionId":session, "reference":summary_reference})).await;
             let after = response(&mut output, 82).await;
             assert_eq!(after["reference"], summary_reference);
             assert_eq!(after["message"]["id"], summary_id);
             assert!(after["message"]["content"].to_string().contains("recalculated HTTP summary"));
-            let status = http_request(
-                request.try_clone().unwrap(), &mut stream, 26,
-                "_goose/unstable/session/control/status", params.clone(),
-            ).await;
-            assert_eq!(status["result"]["phase"], "paused");
-            assert_eq!(status["result"]["activeRunId"], run);
+            let status = mcp_request(&management, "session_status", params.clone()).await;
+            assert_eq!(status["phase"], "paused");
+            assert_eq!(status["activeRunId"], run);
             assert_eq!(requests.load(Ordering::SeqCst), 1);
             assert_eq!(management_requests.load(Ordering::SeqCst), 2);
-            let resumed = http_request(
-                request, &mut stream, 7,
-                "_goose/unstable/session/control/resume", params,
-            ).await;
-            assert_eq!(resumed["result"]["phase"], "running", "{resumed}");
+            let resumed = mcp_request(&management, "session_resume", params).await;
+            assert_eq!(resumed["phase"], "running", "{resumed}");
             entered.notified().await;
             let closed = client
                 .delete(&endpoint)
@@ -497,6 +519,7 @@ fn http_controls_the_live_stdio_run_without_taking_its_attachment() {
             assert!(text.contains("saw steer"), "{text}");
             assert_eq!(requests.load(Ordering::SeqCst), 3);
             assert_eq!(management_requests.load(Ordering::SeqCst), 2);
+            management.cancel().await.unwrap();
             send(&mut input, 4, "session/list", json!({})).await;
             response(&mut output, 4).await;
             #[cfg(unix)]

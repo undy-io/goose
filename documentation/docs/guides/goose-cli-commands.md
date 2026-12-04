@@ -685,15 +685,59 @@ goose acp --http-listen 127.0.0.1:3284
 
 `GOOSE_ACP_HTTP_LISTEN` supplies the address when `--http-listen` is omitted.
 Use an IP address and port (bracket IPv6 addresses). Without either setting,
-no HTTP listener or secret is required. HTTP uses `/acp` and the existing
-`X-Secret-Key` authentication and origin policy; this option does not configure
-TLS. The bound endpoint is printed on stderr; stdout remains ACP protocol data.
+no HTTP listener or secret is required. The listener serves `/acp` and Streamable
+HTTP MCP at `/mcp`, using the existing `X-Secret-Key` authentication. This option
+does not configure TLS. Both bound endpoints are printed on stderr; stdout
+remains ACP protocol data. Standalone `goose serve` retains its existing routes.
 
-Both connections share native sessions and running operations. Ordinary ACP
+MCP accepts absent Origin or origins allowed by the existing goose loopback/file
+policy. Its native host validation retains loopback defaults. Optionally set
+`GOOSE_ACP_HTTP_MCP_ALLOWED_HOSTS` to a JSON array of extra host authorities,
+for example `["management.example:8768", "[2001:db8::1]:8768"]`. Entries are
+trimmed; explicit ports must be decimal `u16` values. A host without a port uses
+native matching across ports. Empty extras retain validation. Invalid supplied
+configuration fails before bind or stdin consumption; the setting is ignored
+when HTTP is disabled.
+
+Legacy MCP transport sessions have no idle-expiry deadline, including while a
+management call is pending. Clients should explicitly close those sessions when
+finished; serving-owner shutdown also cancels them. Initialization retains its
+native timeout. Both `/acp` and `/mcp` limit each complete serialized HTTP request
+body to 16 MiB. Larger bodies receive HTTP 413 before operation dispatch.
+
+The management MCP exposes exactly these tools, each requiring native `sessionId`:
+
+| Tool | Native operation |
+| --- | --- |
+| `session_status` | Control state |
+| `session_pause` | Request cooperative pause |
+| `session_resume` | Resume healthy paused execution |
+| `context_messages_list` | Body-free stored metadata |
+| `context_message_read` | Complete selected native message |
+| `context_instructions_read` | Persisted instruction values |
+| `context_edit` | Atomic paused editing |
+| `context_compact` | Paused whole-context compaction |
+| `context_recalculate` | Selected-source summary recalculation |
+
+Inputs and results use the existing ACP objects described below. Native operation
+failures return MCP `isError` results with structured `{"error": <ACP error>}`,
+preserving the native code, message and data. Ordinary typed argument errors use
+the MCP SDK's diagnostics; edit envelope/content diagnostics remain body-free.
+Initialization and tool listing create no attachment, history load or provider
+activation. These tools are external controls and are absent from the model's
+extension catalog.
+
+The transports share native sessions and running operations. Ordinary ACP
 methods retain their attachment semantics. Stdio completion ends the process;
 an external disconnect leaves stdio running. A serving failure exits nonzero
 without waiting for open input or HTTP peers, and makes no graceful-drainage
 guarantee.
+
+Actual observing-future abandonment before native admission retains the native
+skip behavior. Network loss or MCP cancellation alone does not guarantee that
+the observing future is dropped or admission prevented. Admitted mutations keep
+their service-owned settlement. Serving-owner exit cancels the owned MCP transport;
+process exit adds no mutation-drain guarantee.
 
 The fork provides three private control requests on either ACP transport:
 
@@ -758,8 +802,7 @@ unanswered requests pending. Closing an HTTP request or SSE subscription alone
 does not terminate the logical ACP connection; explicit
 termination can abandon admitted work. Pause is process-local and never resumes
 automatically on disconnection. It excludes background naming and display labels;
-live voice and requested pause mutually refuse. Explicit compaction control
-remains separate work.
+live voice and requested pause mutually refuse.
 
 Stored context inspection uses three additional private requests:
 

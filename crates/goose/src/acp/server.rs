@@ -114,6 +114,8 @@ mod list_sessions;
 mod live_voice;
 mod load_session;
 mod local_inference;
+#[cfg(feature = "acp-http")]
+pub mod management_mcp;
 mod session_control;
 pub use crate::live_voice::LiveVoiceService;
 mod manage_sessions;
@@ -2930,6 +2932,9 @@ impl std::fmt::Display for AcpServingFailure {
 impl std::error::Error for AcpServingFailure {}
 
 #[cfg(feature = "acp-http")]
+pub use crate::acp::transport::AcpHttpOptions;
+
+#[cfg(feature = "acp-http")]
 pub async fn run_with_http(
     builtins: Vec<String>,
     enable_scheduler: bool,
@@ -2938,7 +2943,29 @@ pub async fn run_with_http(
     listener: tokio::net::TcpListener,
     secret_key: String,
 ) -> Result<()> {
-    serve_with_http(
+    run_with_http_options(
+        builtins,
+        enable_scheduler,
+        platform_tools_enabled,
+        delegation_profiles,
+        listener,
+        secret_key,
+        AcpHttpOptions::default(),
+    )
+    .await
+}
+
+#[cfg(feature = "acp-http")]
+pub async fn run_with_http_options(
+    builtins: Vec<String>,
+    enable_scheduler: bool,
+    platform_tools_enabled: bool,
+    delegation_profiles: crate::agents::DelegationProfileCatalog,
+    listener: tokio::net::TcpListener,
+    secret_key: String,
+    options: AcpHttpOptions,
+) -> Result<()> {
+    serve_with_http_options(
         configured_server(
             builtins,
             enable_scheduler,
@@ -2947,6 +2974,7 @@ pub async fn run_with_http(
         ),
         listener,
         secret_key,
+        options,
         tokio::io::stdin().compat(),
         tokio::io::stdout().compat_write(),
     )
@@ -2965,8 +2993,41 @@ where
     R: futures::AsyncRead + Unpin + Send + 'static,
     W: futures::AsyncWrite + Unpin + Send + 'static,
 {
+    serve_with_http_options(
+        server,
+        listener,
+        secret_key,
+        AcpHttpOptions::default(),
+        read,
+        write,
+    )
+    .await
+}
+
+#[cfg(feature = "acp-http")]
+pub async fn serve_with_http_options<R, W>(
+    server: Arc<crate::acp::server_factory::AcpServer>,
+    listener: tokio::net::TcpListener,
+    secret_key: String,
+    options: AcpHttpOptions,
+    read: R,
+    write: W,
+) -> Result<()>
+where
+    R: futures::AsyncRead + Unpin + Send + 'static,
+    W: futures::AsyncWrite + Unpin + Send + 'static,
+{
     let connection = server.create_connection().await?;
-    let router = crate::acp::transport::create_authenticated_acp_router(server, secret_key);
+    let cancellation = CancellationToken::new();
+    let _shutdown = cancellation.clone().drop_guard();
+    let management = management_mcp::ManagementMcp::new(connection.services.clone());
+    let router = crate::acp::transport::create_authenticated_management_router(
+        server,
+        management,
+        secret_key,
+        options,
+        cancellation,
+    );
     let http = tokio::spawn(async move { axum::serve(listener, router).await });
     serve_stdio_with_http(serve(connection, read, write), http).await
 }

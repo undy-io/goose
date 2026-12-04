@@ -6,6 +6,14 @@ use crate::session::context_edit::{
 };
 use crate::session::session_manager::{StoredContextError, StoredMessage};
 
+pub(super) fn parse_edit_request(
+    params: serde_json::Value,
+) -> Result<StoredContextEditRequest, agent_client_protocol::Error> {
+    serde_json::from_value(params).map_err(|_| {
+        agent_client_protocol::Error::invalid_params().data("invalid context edit request")
+    })
+}
+
 fn native_edit_message(
     message: StoredContextEditableMessage,
     operation_index: usize,
@@ -230,86 +238,110 @@ fn describe_message(stored: StoredMessage) -> StoredContextMessageMetadata {
     }
 }
 
+pub(super) async fn edit_stored_context(
+    services: &Arc<StateMachineServices>,
+    req: StoredContextEditRequest,
+) -> Result<StoredContextEditResponse, agent_client_protocol::Error> {
+    let session_id = req.session_id.clone();
+    let edit = native_edit(req)?;
+    let outcome = services
+        .edit_stored_context(session_id.clone(), edit)
+        .await
+        .map_err(|error| edit_error(error, &session_id))?;
+    Ok(StoredContextEditResponse {
+        session_id,
+        results: outcome
+            .results
+            .into_iter()
+            .map(|reference| StoredContextEditResult { reference })
+            .collect(),
+    })
+}
+
+pub(super) async fn list_stored_context_messages(
+    services: &Arc<StateMachineServices>,
+    req: StoredContextMessagesListRequest,
+) -> Result<StoredContextMessagesListResponse, agent_client_protocol::Error> {
+    let page = services
+        .session_manager
+        .list_stored_messages(
+            &req.session_id,
+            req.after.as_deref(),
+            req.limit.unwrap_or(50),
+        )
+        .await
+        .map_err(|error| inspection_error(error, &req.session_id, req.after.as_deref()))?;
+    Ok(StoredContextMessagesListResponse {
+        session_id: req.session_id,
+        messages: page.messages.into_iter().map(describe_message).collect(),
+        next_cursor: page.next_cursor,
+    })
+}
+
+pub(super) async fn read_stored_context_message(
+    services: &Arc<StateMachineServices>,
+    req: StoredContextMessageReadRequest,
+) -> Result<StoredContextMessageReadResponse, agent_client_protocol::Error> {
+    let stored = services
+        .session_manager
+        .read_stored_message(&req.session_id, &req.reference)
+        .await
+        .map_err(|error| inspection_error(error, &req.session_id, Some(&req.reference)))?;
+    Ok(StoredContextMessageReadResponse {
+        session_id: req.session_id,
+        reference: stored.reference,
+        order: stored.order,
+        message: serde_json::to_value(stored.message).internal_err()?,
+    })
+}
+
+pub(super) async fn read_stored_context_instructions(
+    services: &Arc<StateMachineServices>,
+    req: StoredContextInstructionsReadRequest,
+) -> Result<StoredContextInstructionsReadResponse, agent_client_protocol::Error> {
+    let stored = services
+        .session_manager
+        .read_stored_instructions(&req.session_id)
+        .await
+        .map_err(|error| inspection_error(error, &req.session_id, None))?;
+    Ok(StoredContextInstructionsReadResponse {
+        session_id: req.session_id,
+        system_prompt_override: stored.system_prompt_override,
+        system_prompt_extras: stored
+            .system_prompt_extras
+            .into_iter()
+            .map(|(key, text)| StoredContextInstructionExtra { key, text })
+            .collect(),
+    })
+}
+
 impl AcpConnection {
     pub(super) async fn on_edit_stored_context(
         &self,
         req: StoredContextEditRequest,
     ) -> Result<StoredContextEditResponse, agent_client_protocol::Error> {
-        let session_id = req.session_id.clone();
-        let edit = native_edit(req)?;
-        let outcome = self
-            .services
-            .edit_stored_context(session_id.clone(), edit)
-            .await
-            .map_err(|error| edit_error(error, &session_id))?;
-        Ok(StoredContextEditResponse {
-            session_id,
-            results: outcome
-                .results
-                .into_iter()
-                .map(|reference| StoredContextEditResult { reference })
-                .collect(),
-        })
+        edit_stored_context(&self.services, req).await
     }
 
     pub(super) async fn on_list_stored_context_messages(
         &self,
         req: StoredContextMessagesListRequest,
     ) -> Result<StoredContextMessagesListResponse, agent_client_protocol::Error> {
-        let page = self
-            .services
-            .session_manager
-            .list_stored_messages(
-                &req.session_id,
-                req.after.as_deref(),
-                req.limit.unwrap_or(50),
-            )
-            .await
-            .map_err(|error| inspection_error(error, &req.session_id, req.after.as_deref()))?;
-        Ok(StoredContextMessagesListResponse {
-            session_id: req.session_id,
-            messages: page.messages.into_iter().map(describe_message).collect(),
-            next_cursor: page.next_cursor,
-        })
+        list_stored_context_messages(&self.services, req).await
     }
 
     pub(super) async fn on_read_stored_context_message(
         &self,
         req: StoredContextMessageReadRequest,
     ) -> Result<StoredContextMessageReadResponse, agent_client_protocol::Error> {
-        let stored = self
-            .services
-            .session_manager
-            .read_stored_message(&req.session_id, &req.reference)
-            .await
-            .map_err(|error| inspection_error(error, &req.session_id, Some(&req.reference)))?;
-        Ok(StoredContextMessageReadResponse {
-            session_id: req.session_id,
-            reference: stored.reference,
-            order: stored.order,
-            message: serde_json::to_value(stored.message).internal_err()?,
-        })
+        read_stored_context_message(&self.services, req).await
     }
 
     pub(super) async fn on_read_stored_context_instructions(
         &self,
         req: StoredContextInstructionsReadRequest,
     ) -> Result<StoredContextInstructionsReadResponse, agent_client_protocol::Error> {
-        let stored = self
-            .services
-            .session_manager
-            .read_stored_instructions(&req.session_id)
-            .await
-            .map_err(|error| inspection_error(error, &req.session_id, None))?;
-        Ok(StoredContextInstructionsReadResponse {
-            session_id: req.session_id,
-            system_prompt_override: stored.system_prompt_override,
-            system_prompt_extras: stored
-                .system_prompt_extras
-                .into_iter()
-                .map(|(key, text)| StoredContextInstructionExtra { key, text })
-                .collect(),
-        })
+        read_stored_context_instructions(&self.services, req).await
     }
 }
 

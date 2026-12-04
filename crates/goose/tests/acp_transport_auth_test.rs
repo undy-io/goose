@@ -6,12 +6,300 @@ use axum::body::Body;
 use axum::http::{HeaderValue, Method, Request, Response, StatusCode};
 use axum::Router;
 use goose::acp::server::AcpBuiltinSelection;
+use goose::acp::server::{management_mcp::ManagementMcp, AcpHttpOptions};
 use goose::acp::server_factory::{AcpServer, AcpServerFactoryConfig};
 use goose::acp::transport::{create_acp_router, create_authenticated_acp_router, create_router};
-use goose::agents::GoosePlatform;
+use goose::agents::{GoosePlatform, StateMachineServices, StateMachineServicesConfig};
+use goose::config::permission::PermissionManager;
+use goose::session::SessionManager;
+use serde_json::{json, Value};
+use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
 const SECRET: &str = "test-secret-token";
+
+fn management_router(dir: &tempfile::TempDir, options: AcpHttpOptions) -> Router {
+    let config_dir = dir.path().join("goose");
+    let server = Arc::new(AcpServer::new(AcpServerFactoryConfig {
+        builtins: AcpBuiltinSelection::default(),
+        config_dir: config_dir.clone(),
+        goose_platform: GoosePlatform::GooseCli,
+        additional_source_roots: vec![],
+        session_cwd: None,
+        enable_scheduler: false,
+    }));
+    let services = StateMachineServices::with_config(StateMachineServicesConfig::new(
+        Arc::new(SessionManager::new(config_dir.clone())),
+        Arc::new(PermissionManager::new(config_dir)),
+        None,
+        true,
+        GoosePlatform::GooseCli,
+    ));
+    goose::acp::transport::create_authenticated_management_router(
+        server,
+        ManagementMcp::new(services),
+        SECRET.into(),
+        options,
+        CancellationToken::new(),
+    )
+}
+
+#[test]
+fn management_host_configuration_rejects_invalid_supplied_values() {
+    for value in [
+        "null",
+        "{}",
+        "[1]",
+        r#"[""]"#,
+        r#"["  "]"#,
+        r#"["user@localhost"]"#,
+        r#"["https://localhost"]"#,
+        r#"["host/path"]"#,
+        r#"["host?"]"#,
+        r#"["host#fragment"]"#,
+        r#"["host:"]"#,
+        r#"["host:abc"]"#,
+        r#"["host:+80"]"#,
+        r#"["host:65536"]"#,
+        r#"["[::1]:"]"#,
+        r#"["[::1]:65536"]"#,
+    ] {
+        assert!(
+            AcpHttpOptions::from_mcp_allowed_hosts_json(value).is_err(),
+            "{value}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn management_auth_origin_cors_and_native_host_matching() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = management_router(
+        &dir,
+        AcpHttpOptions::from_mcp_allowed_hosts_json(
+            r#"[" management.example:4567 ", "[2001:db8::1]:8080", "host-only.example"]"#,
+        )
+        .unwrap(),
+    );
+    for method in [Method::GET, Method::POST, Method::DELETE] {
+        assert_eq!(
+            send(&router, method.clone(), "/mcp", &[("Host", "localhost")]).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            send(
+                &router,
+                method,
+                "/mcp",
+                &[("Host", "localhost"), ("X-Secret-Key", "wrong")]
+            )
+            .await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    for host in [
+        "localhost:1234",
+        "127.0.0.1:45",
+        "[::1]:8768",
+        "MANAGEMENT.EXAMPLE:4567",
+        "[2001:db8::1]:8080",
+        "host-only.example:1",
+        "host-only.example:65535",
+    ] {
+        let status = send(
+            &router,
+            Method::GET,
+            "/mcp",
+            &[("Host", host), ("X-Secret-Key", SECRET)],
+        )
+        .await;
+        assert_ne!(status, StatusCode::FORBIDDEN, "{host}");
+        assert_ne!(status, StatusCode::UNAUTHORIZED, "{host}");
+    }
+    for host in [
+        "management.example:4568",
+        "management.example",
+        "[2001:db8::1]:8081",
+        "other.example",
+    ] {
+        assert_eq!(
+            send(
+                &router,
+                Method::GET,
+                "/mcp",
+                &[("Host", host), ("X-Secret-Key", SECRET)]
+            )
+            .await,
+            StatusCode::FORBIDDEN,
+            "{host}"
+        );
+    }
+    for method in [Method::POST, Method::OPTIONS] {
+        assert_eq!(
+            send(
+                &router,
+                method,
+                "/mcp",
+                &[
+                    ("Host", "localhost"),
+                    ("X-Secret-Key", SECRET),
+                    ("Origin", "https://other.example")
+                ]
+            )
+            .await,
+            StatusCode::FORBIDDEN
+        );
+    }
+    for origin in [
+        "http://localhost:1234",
+        "https://127.0.0.1:5678",
+        "http://[::1]",
+        "null",
+        "file://",
+    ] {
+        let response = send_response(&router, Method::OPTIONS, "/mcp", &[
+            ("Origin", origin), ("Access-Control-Request-Method", "POST"),
+            ("Access-Control-Request-Headers", "content-type,x-secret-key,mcp-session-id,mcp-protocol-version,mcp-method,mcp-name,mcp-param-sessionid"),
+        ]).await;
+        assert!(response.status().is_success());
+        assert_eq!(response.headers()["access-control-allow-origin"], origin);
+        assert_eq!(response.headers()["access-control-allow-headers"], "*");
+    }
+    let response = send_response(
+        &router,
+        Method::GET,
+        "/mcp",
+        &[
+            ("Host", "localhost"),
+            ("X-Secret-Key", SECRET),
+            ("Origin", "http://localhost:1234"),
+        ],
+    )
+    .await;
+    let exposed = response.headers()["access-control-expose-headers"]
+        .to_str()
+        .unwrap();
+    assert!(exposed.contains("mcp-session-id") && exposed.contains("mcp-protocol-version"));
+    assert_ne!(
+        send(
+            &router,
+            Method::GET,
+            "/mcp?token=test-secret-token",
+            &[("Host", "localhost")]
+        )
+        .await,
+        StatusCode::UNAUTHORIZED
+    );
+    let defaults = management_router(
+        &dir,
+        AcpHttpOptions::from_mcp_allowed_hosts_json("[]").unwrap(),
+    );
+    assert_eq!(
+        send(
+            &defaults,
+            Method::GET,
+            "/mcp",
+            &[("Host", "other.example"), ("X-Secret-Key", SECRET)]
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+    assert_ne!(
+        send(&defaults, Method::GET, "/acp", &[("X-Secret-Key", SECRET)]).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        send(
+            &router,
+            Method::GET,
+            "/status",
+            &[("Host", "localhost"), ("X-Secret-Key", SECRET)]
+        )
+        .await,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn management_edit_accepts_streamed_bodies_up_to_the_acp_limit() {
+    async fn post(router: &Router, session: Option<&str>, payload: Value) -> Response<Body> {
+        let bytes = axum::body::Bytes::from(serde_json::to_vec(&payload).unwrap());
+        let stream = futures::stream::unfold(bytes, |mut remaining| async move {
+            if remaining.is_empty() {
+                None
+            } else {
+                let chunk = remaining.split_to(remaining.len().min(64 * 1024));
+                Some((Ok::<_, std::io::Error>(chunk), remaining))
+            }
+        });
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .header("Host", "localhost")
+            .header("X-Secret-Key", SECRET)
+            .header("Accept", "application/json, text/event-stream")
+            .header("Content-Type", "application/json")
+            .header("Mcp-Protocol-Version", "2025-03-26");
+        if let Some(session) = session {
+            request = request.header("Mcp-Session-Id", session);
+        }
+        let request = request.body(Body::from_stream(stream)).unwrap();
+        assert!(!request.headers().contains_key("Content-Length"));
+        router.clone().oneshot(request).await.unwrap()
+    }
+
+    async fn response_json(response: Response<Body>) -> Value {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        text.lines()
+            .filter_map(|line| line.strip_prefix("data:"))
+            .find_map(|data| serde_json::from_str(data).ok())
+            .unwrap()
+    }
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let dir = tempfile::tempdir().unwrap();
+        let router = management_router(&dir, AcpHttpOptions::default());
+        let initialized = post(&router, None, json!({
+            "jsonrpc":"2.0", "id":1, "method":"initialize", "params":{
+                "protocolVersion":"2025-03-26", "capabilities":{},
+                "clientInfo":{"name":"body-limit-test","version":"1"}
+            }
+        })).await;
+        assert_eq!(initialized.status(), StatusCode::OK);
+        let session = initialized.headers()["mcp-session-id"].to_str().unwrap().to_owned();
+        assert_eq!(response_json(initialized).await["id"], 1);
+        let initialized = post(&router, Some(&session), json!({
+            "jsonrpc":"2.0", "method":"notifications/initialized"
+        })).await;
+        assert_eq!(initialized.status(), StatusCode::ACCEPTED);
+
+        for megabytes in [4, 16] {
+            let response = post(&router, Some(&session), json!({
+                "jsonrpc":"2.0", "id":2, "method":"tools/call", "params":{
+                    "name":"context_edit", "arguments":{
+                        "sessionId":"unowned", "operations":[{"op":"insert", "message":{
+                            "role":"user", "content":[{"type":"text","text":"x".repeat(megabytes * 1024 * 1024)}],
+                            "userVisible":true, "agentVisible":true
+                        }}]
+                    }
+                }
+            })).await;
+            if megabytes == 16 {
+                assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+            } else {
+                assert_eq!(response.status(), StatusCode::OK);
+                let response = response_json(response).await;
+                assert_eq!(response["result"]["isError"], true);
+                assert_eq!(response["result"]["structuredContent"]["error"],
+                    serde_json::to_value(agent_client_protocol::Error::invalid_request()
+                        .data("session is not owned by the live runtime")).unwrap());
+            }
+        }
+    }).await.unwrap();
+}
 
 #[tokio::test]
 async fn combined_transport_router_requires_its_secret() {

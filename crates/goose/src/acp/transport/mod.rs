@@ -15,8 +15,65 @@ use axum::{
 };
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
+use crate::acp::server::management_mcp::ManagementMcp;
 use crate::acp::server::LazyAcpConnection;
 use crate::acp::server_factory::AcpServer;
+use rmcp::transport::streamable_http_server::{
+    session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
+};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Clone, Debug, Default)]
+pub struct AcpHttpOptions {
+    mcp_allowed_hosts: Vec<String>,
+}
+
+impl AcpHttpOptions {
+    pub fn from_mcp_allowed_hosts_json(value: &str) -> anyhow::Result<Self> {
+        use anyhow::{bail, Context};
+        use axum::http::uri::Authority;
+
+        let entries: Vec<String> = serde_json::from_str(value)
+            .context("GOOSE_ACP_HTTP_MCP_ALLOWED_HOSTS must be a JSON array of strings")?;
+        let mut hosts = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let value = entry.trim();
+            let invalid = || {
+                anyhow::anyhow!(
+                    "GOOSE_ACP_HTTP_MCP_ALLOWED_HOSTS contains an invalid host authority"
+                )
+            };
+            let authority: Authority = value.parse().map_err(|_| invalid())?;
+            if authority.host().is_empty()
+                || value.chars().any(|c| matches!(c, '@' | '/' | '?' | '#'))
+            {
+                return Err(invalid());
+            }
+            let port = if value.starts_with('[') {
+                let (_, suffix) = value.split_once(']').ok_or_else(invalid)?;
+                if suffix.is_empty() {
+                    None
+                } else {
+                    Some(suffix.strip_prefix(':').ok_or_else(invalid)?)
+                }
+            } else {
+                value.split_once(':').map(|(_, port)| port)
+            };
+            if let Some(port) = port {
+                if port.is_empty()
+                    || !port.bytes().all(|byte| byte.is_ascii_digit())
+                    || port.parse::<u16>().is_err()
+                {
+                    bail!("GOOSE_ACP_HTTP_MCP_ALLOWED_HOSTS contains an invalid explicit port");
+                }
+            }
+            hosts.push(value.to_owned());
+        }
+        Ok(Self {
+            mcp_allowed_hosts: hosts,
+        })
+    }
+}
 
 // The upstream ACP HTTP server only supports exact origin allowlists for
 // WebSocket upgrades; Goose applies its richer loopback predicate before this.
@@ -219,6 +276,69 @@ pub fn create_acp_router(server: Arc<AcpServer>) -> Router {
 /// ACP-only access using the same authenticated origin policy as `goose serve`.
 pub fn create_authenticated_acp_router(server: Arc<AcpServer>, secret_key: String) -> Router {
     create_acp_router_with_policy(server, AcpOriginPolicy::local_default(), Some(secret_key))
+}
+
+async fn enforce_mcp_origin(
+    State(policy): State<AcpOriginPolicy>,
+    request: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    if request
+        .headers()
+        .get(header::ORIGIN)
+        .is_some_and(|origin| !policy.origin_allowed(origin))
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(next.run(request).await)
+}
+
+/// Authenticated combined access for `goose acp`; standalone `goose serve` keeps its routes.
+pub fn create_authenticated_management_router(
+    server: Arc<AcpServer>,
+    management: ManagementMcp,
+    secret_key: String,
+    options: AcpHttpOptions,
+    cancellation_token: CancellationToken,
+) -> Router {
+    let policy = AcpOriginPolicy::local_default();
+    let mut config = StreamableHttpServerConfig::default();
+    config.allowed_hosts.extend(options.mcp_allowed_hosts);
+    config.cancellation_token = cancellation_token;
+    // Match the locked ACP HTTP transport's request-body limit.
+    config.max_request_body_bytes = 16 * 1024 * 1024;
+    let mut session_manager = LocalSessionManager::default();
+    // The native idle timer can expire while a management operation is pending.
+    session_manager.session_config.keep_alive = None;
+    let service = StreamableHttpService::new(
+        move || Ok(management.clone()),
+        Arc::new(session_manager),
+        config,
+    );
+    let cors_policy = policy.clone();
+    let mcp = Router::new()
+        .route_service("/mcp", service)
+        .layer(axum::middleware::from_fn_with_state(
+            secret_key.clone(),
+            auth::check_acp_token,
+        ))
+        .layer(
+            CorsLayer::new()
+                .allow_origin(AllowOrigin::predicate(move |origin, _| {
+                    cors_policy.origin_allowed(origin)
+                }))
+                .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
+                .allow_headers(Any)
+                .expose_headers([
+                    HeaderName::from_static("mcp-session-id"),
+                    HeaderName::from_static("mcp-protocol-version"),
+                ]),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            policy,
+            enforce_mcp_origin,
+        ));
+    create_authenticated_acp_router(server, secret_key).merge(mcp)
 }
 
 async fn health() -> &'static str {

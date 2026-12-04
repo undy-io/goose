@@ -83,6 +83,21 @@ fn acp_http_secret(value: Option<&str>) -> Result<String> {
 }
 
 #[cfg(feature = "acp-http")]
+fn acp_http_options(
+    environment: Option<&std::ffi::OsStr>,
+) -> Result<goose::acp::server::AcpHttpOptions> {
+    match environment {
+        None => Ok(goose::acp::server::AcpHttpOptions::default()),
+        Some(value) => {
+            let value = value
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("GOOSE_ACP_HTTP_MCP_ALLOWED_HOSTS must be UTF-8"))?;
+            goose::acp::server::AcpHttpOptions::from_mcp_allowed_hosts_json(value)
+        }
+    }
+}
+
+#[cfg(feature = "acp-http")]
 fn generate_serve_secret_key() -> String {
     use rand::distr::{Alphanumeric, SampleString};
 
@@ -2839,22 +2854,30 @@ pub async fn cli() -> anyhow::Result<()> {
             if let Some(address) = address {
                 let secret =
                     acp_http_secret(std::env::var(GOOSE_SERVER_SECRET_KEY_ENV).ok().as_deref())?;
+                let options = acp_http_options(
+                    std::env::var_os("GOOSE_ACP_HTTP_MCP_ALLOWED_HOSTS").as_deref(),
+                )?;
                 let listener = tokio::net::TcpListener::bind(address)
                     .await
                     .map_err(|error| {
                         anyhow::anyhow!("Cannot bind HTTP ACP listener at {address}: {error}")
                     })?;
                 eprintln!(
+                    "MCP HTTP listening at http://{}/mcp",
+                    listener.local_addr()?
+                );
+                eprintln!(
                     "ACP HTTP listening at http://{}/acp",
                     listener.local_addr()?
                 );
-                let result = goose::acp::server::run_with_http(
+                let result = goose::acp::server::run_with_http_options(
                     builtins,
                     enable_scheduler,
                     !no_platform_tools,
                     profiles,
                     listener,
                     secret,
+                    options,
                 )
                 .await;
                 if let Err(error) = &result {
@@ -3018,6 +3041,17 @@ mod tests {
                 acp_http_secret(Some("  selected-secret\n")).unwrap(),
                 "selected-secret"
             );
+            assert!(acp_http_options(None).is_ok());
+            assert!(acp_http_options(Some(OsStr::new("[]"))).is_ok());
+            assert!(acp_http_options(Some(OsStr::new(r#"["pod.example:8767"]"#))).is_ok());
+            for value in ["", "null", "invalid", r#"["pod.example:bad"]"#] {
+                assert!(acp_http_options(Some(OsStr::new(value))).is_err());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                assert!(acp_http_options(Some(OsStr::from_bytes(b"\xff"))).is_err());
+            }
             let cli = Cli::try_parse_from([
                 "goose",
                 "acp",

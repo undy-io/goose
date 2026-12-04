@@ -51,46 +51,58 @@ fn compaction_error(error: anyhow::Error, session_id: &str) -> agent_client_prot
     Error::internal_error().data(format!("{error:#}"))
 }
 
+pub(super) async fn compact_stored_context(
+    services: &Arc<StateMachineServices>,
+    req: StoredContextCompactRequest,
+) -> Result<StoredContextCompactionResponse, agent_client_protocol::Error> {
+    let outcome = services
+        .compact_stored_context(req.session_id.clone())
+        .await
+        .map_err(|error| compaction_error(error, &req.session_id))?;
+    Ok(StoredContextCompactionResponse {
+        session_id: req.session_id,
+        reference: outcome.reference,
+        input_references: outcome.input_references,
+    })
+}
+
+pub(super) async fn recalculate_stored_summary(
+    services: &Arc<StateMachineServices>,
+    req: StoredContextRecalculateRequest,
+) -> Result<StoredContextCompactionResponse, agent_client_protocol::Error> {
+    let algorithm = req.summary_type.map(|kind| match kind {
+        StoredContextSummaryType::Conversation => SummaryAlgorithm::Conversation,
+        StoredContextSummaryType::ToolPair => SummaryAlgorithm::ToolPair,
+    });
+    let outcome = services
+        .recalculate_stored_summary(
+            req.session_id.clone(),
+            req.reference,
+            req.input_references,
+            algorithm,
+        )
+        .await
+        .map_err(|error| compaction_error(error, &req.session_id))?;
+    Ok(StoredContextCompactionResponse {
+        session_id: req.session_id,
+        reference: outcome.reference,
+        input_references: outcome.input_references,
+    })
+}
+
 impl AcpConnection {
     pub(super) async fn on_compact_stored_context(
         &self,
         req: StoredContextCompactRequest,
     ) -> Result<StoredContextCompactionResponse, agent_client_protocol::Error> {
-        let outcome = self
-            .services
-            .compact_stored_context(req.session_id.clone())
-            .await
-            .map_err(|error| compaction_error(error, &req.session_id))?;
-        Ok(StoredContextCompactionResponse {
-            session_id: req.session_id,
-            reference: outcome.reference,
-            input_references: outcome.input_references,
-        })
+        compact_stored_context(&self.services, req).await
     }
 
     pub(super) async fn on_recalculate_stored_summary(
         &self,
         req: StoredContextRecalculateRequest,
     ) -> Result<StoredContextCompactionResponse, agent_client_protocol::Error> {
-        let algorithm = req.summary_type.map(|kind| match kind {
-            StoredContextSummaryType::Conversation => SummaryAlgorithm::Conversation,
-            StoredContextSummaryType::ToolPair => SummaryAlgorithm::ToolPair,
-        });
-        let outcome = self
-            .services
-            .recalculate_stored_summary(
-                req.session_id.clone(),
-                req.reference,
-                req.input_references,
-                algorithm,
-            )
-            .await
-            .map_err(|error| compaction_error(error, &req.session_id))?;
-        Ok(StoredContextCompactionResponse {
-            session_id: req.session_id,
-            reference: outcome.reference,
-            input_references: outcome.input_references,
-        })
+        recalculate_stored_summary(&self.services, req).await
     }
 }
 
