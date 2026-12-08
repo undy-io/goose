@@ -19,7 +19,7 @@ use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::{Peer, RoleClient};
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines};
@@ -118,6 +118,8 @@ fn http_controls_the_live_stdio_run_without_taking_its_attachment() {
             let release = Arc::new(Notify::new());
             let requests = Arc::new(AtomicUsize::new(0));
             let management_requests = Arc::new(AtomicUsize::new(0));
+            let teacher_enabled = Arc::new(AtomicBool::new(false));
+            let teacher_requests = Arc::new(AtomicUsize::new(0));
             let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let provider_url = format!("http://{}", provider.local_addr().unwrap());
             let route = post({
@@ -125,11 +127,15 @@ fn http_controls_the_live_stdio_run_without_taking_its_attachment() {
                 let release = release.clone();
                 let requests = requests.clone();
                 let management_requests = management_requests.clone();
+                let teacher_enabled = teacher_enabled.clone();
+                let teacher_requests = teacher_requests.clone();
                 move |Json(body): Json<Value>| {
                     let entered = entered.clone();
                     let release = release.clone();
                     let requests = requests.clone();
                     let management_requests = management_requests.clone();
+                    let teacher_enabled = teacher_enabled.clone();
+                    let teacher_requests = teacher_requests.clone();
                     async move {
                         let messages = body["messages"].as_array().unwrap();
                         let is_management = messages.len() == 2
@@ -146,6 +152,18 @@ fn http_controls_the_live_stdio_run_without_taking_its_attachment() {
                                 0 => include_str!("acp_test_data/openai_context_compact.txt"),
                                 1 => include_str!("acp_test_data/openai_context_recalculate.txt"),
                                 extra => panic!("unexpected management request {extra}: {body}"),
+                            }
+                        } else if teacher_enabled.load(Ordering::SeqCst) {
+                            assert!(text.contains("teacher retained input"));
+                            match teacher_requests.fetch_add(1, Ordering::SeqCst) {
+                                0 => include_str!("acp_test_data/openai_response_breakpoint_draft.txt"),
+                                1 => {
+                                    assert!(text.contains("teacher instructions"));
+                                    assert!(!text.contains("teacher draft to discard"));
+                                    assert!(!text.contains("teacher edited draft"));
+                                    include_str!("acp_test_data/openai_response_breakpoint_final.txt")
+                                }
+                                extra => panic!("unexpected teacher request {extra}: {body}"),
                             }
                         } else {
                             assert!(!text.contains("must not be queued"));
@@ -519,6 +537,99 @@ fn http_controls_the_live_stdio_run_without_taking_its_attachment() {
             assert!(text.contains("saw steer"), "{text}");
             assert_eq!(requests.load(Ordering::SeqCst), 3);
             assert_eq!(management_requests.load(Ordering::SeqCst), 2);
+
+            teacher_enabled.store(true, Ordering::SeqCst);
+            let params = json!({"sessionId":session});
+            let armed = mcp_request(&management, "session_set_response_breakpoint",
+                json!({"sessionId":session,"enabled":true})).await;
+            assert_eq!(armed["pauseAfterResponse"], true);
+            assert_eq!(armed["responseReferences"], Value::Null);
+            send(&mut input, 90, "session/prompt", json!({"sessionId":session,
+                "prompt":[{"type":"text","text":"teacher retained input"}]})).await;
+            let teacher_run = loop {
+                let update = next(&mut output).await;
+                if let Some(run) = update["params"]["update"]["_meta"]["goose"]["activeRunId"].as_str() {
+                    break run.to_string();
+                }
+                assert_ne!(update["id"], 90, "teacher prompt completed before run start: {update}");
+            };
+            let held = loop {
+                let status = mcp_request(&management, "session_status", params.clone()).await;
+                assert_eq!(status["activeRunId"], teacher_run, "{status}");
+                if status["phase"] == "paused" && status["responseReferences"].is_array() { break status; }
+                tokio::task::yield_now().await;
+            };
+            let first = held["responseReferences"].as_array().unwrap();
+            assert!(!first.is_empty());
+            let mut draft = None;
+            for reference in first {
+                let body = mcp_request(&management, "context_message_read",
+                    json!({"sessionId":session,"reference":reference})).await;
+                if body["message"]["content"].to_string().contains("teacher draft to discard") {
+                    assert!(draft.replace(reference.clone()).is_none());
+                }
+            }
+            let draft = draft.expect("receipt must contain the persisted draft");
+            mcp_request(&management, "context_edit", json!({"sessionId":session,
+                "operations":[{"op":"replace","reference":draft,"message":{
+                    "role":"assistant","content":[{"type":"text","text":"teacher edited draft"}],
+                    "userVisible":true,"agentVisible":true}}]})).await;
+            send(&mut input, 91, "_goose/unstable/session/context/messages/read",
+                json!({"sessionId":session,"reference":draft})).await;
+            loop {
+                let update = next(&mut output).await;
+                assert_ne!(update["id"], 90, "teacher prompt completed while held: {update}");
+                if update["id"] == 91 {
+                    assert!(update.get("error").is_none(), "{update}");
+                    assert_eq!(update["result"]["message"]["content"][0]["text"], "teacher edited draft");
+                    break;
+                }
+            }
+            let removals: Vec<_> = first.iter().map(|reference|
+                json!({"op":"remove","reference":reference})).collect();
+            mcp_request(&management, "context_edit", json!({"sessionId":session,
+                "operations":removals,"instructions":{"systemPromptOverride":null,
+                    "systemPromptExtras":[{"key":"teacher","text":"teacher instructions"}]}})).await;
+            assert_eq!(mcp_request(&management, "session_status", params.clone()).await["responseReferences"], held["responseReferences"]);
+            assert_eq!(teacher_requests.load(Ordering::SeqCst), 1);
+            mcp_request(&management, "session_resume", params.clone()).await;
+            let regenerated = loop {
+                let status = mcp_request(&management, "session_status", params.clone()).await;
+                assert_eq!(status["activeRunId"], teacher_run, "{status}");
+                if status["phase"] == "paused" && status["responseReferences"].is_array() { break status; }
+                tokio::task::yield_now().await;
+            };
+            let second = regenerated["responseReferences"].as_array().unwrap();
+            assert!(!second.is_empty());
+            assert!(second.iter().all(|reference| !first.contains(reference)));
+            assert_eq!(teacher_requests.load(Ordering::SeqCst), 2);
+            let disabled = mcp_request(&management, "session_set_response_breakpoint",
+                json!({"sessionId":session,"enabled":false})).await;
+            assert_eq!(disabled["phase"], "paused");
+            assert_eq!(disabled["pauseAfterResponse"], false);
+            assert_eq!(disabled["responseReferences"], regenerated["responseReferences"]);
+            mcp_request(&management, "session_resume", params.clone()).await;
+            let mut final_text = String::new();
+            loop {
+                let update = next(&mut output).await;
+                let content = &update["params"]["update"];
+                if content["sessionUpdate"] == "agent_message_chunk" {
+                    final_text.push_str(content["content"]["text"].as_str().unwrap());
+                }
+                if update["id"] == 90 {
+                    assert_eq!(update["result"]["stopReason"], "end_turn", "{update}");
+                    break;
+                }
+            }
+            assert!(final_text.contains("teacher final response"), "{final_text}");
+            let finished = mcp_request(&management, "session_status", params).await;
+            assert_eq!(finished["phase"], "running");
+            assert_eq!(finished["activeRunId"], Value::Null);
+            assert_eq!(finished["responseReferences"], Value::Null);
+            teacher_enabled.store(false, Ordering::SeqCst);
+            assert_eq!(teacher_requests.load(Ordering::SeqCst), 2);
+            assert_eq!(requests.load(Ordering::SeqCst), 3);
+            assert_eq!(management_requests.load(Ordering::SeqCst), 2);
             management.cancel().await.unwrap();
             send(&mut input, 4, "session/list", json!({})).await;
             response(&mut output, 4).await;
@@ -602,6 +713,7 @@ fn http_controls_the_live_stdio_run_without_taking_its_attachment() {
                     .get_session(&session, true).await.unwrap().conversation.unwrap();
                 assert!(!history.messages().iter().any(|message| message.as_concat_text() == "unsafe retry"));
             }
+            assert_eq!(teacher_requests.load(Ordering::SeqCst), 2);
             input.shutdown().await.unwrap();
             owner.await.unwrap().unwrap();
             provider.abort();

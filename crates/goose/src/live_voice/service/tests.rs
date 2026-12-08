@@ -62,8 +62,9 @@ fn service() -> LiveVoiceService {
     LiveVoiceService::for_test(provider, Arc::new(ActiveRunRegistry::default()))
 }
 
-#[test]
-fn pause_and_native_voice_reservation_are_mutually_exclusive() {
+#[test_case::test_case(false; "pause")]
+#[test_case::test_case(true; "response_breakpoint")]
+fn pause_or_response_breakpoint_and_native_voice_reservation_are_mutually_exclusive(armed: bool) {
     use crate::agents::session_control::SessionControl;
     use std::sync::Barrier;
 
@@ -71,35 +72,44 @@ fn pause_and_native_voice_reservation_are_mutually_exclusive() {
     let runs = Arc::new(ActiveRunRegistry::default());
     let service = LiveVoiceService::for_test(provider, runs.clone());
     let control = SessionControl::default();
-    let barrier = Barrier::new(2);
-    let (reservation, paused) = std::thread::scope(|scope| {
-        let pauser = scope.spawn(|| {
-            barrier.wait();
+    let configure = || {
+        if armed {
+            control.set_response_breakpoint(true, || false, || runs.live_active("voice-race"))
+        } else {
             control.request_pause(|| runs.live_active("voice-race"))
+        }
+    };
+    let barrier = Barrier::new(2);
+    let (reservation, configured) = std::thread::scope(|scope| {
+        let setter = scope.spawn(|| {
+            barrier.wait();
+            configure()
         });
         barrier.wait();
         let reservation =
             control.with_running(|| service.reserve_interaction("voice-race", GooseMode::Auto));
-        (reservation, pauser.join().unwrap())
+        (reservation, setter.join().unwrap())
     });
-    assert_ne!(reservation.is_ok(), paused.is_ok());
+    assert_ne!(reservation.is_ok(), configured.is_ok());
     if let Ok(reservation) = reservation {
         drop(reservation.unwrap());
     }
-    control
-        .request_pause(|| runs.live_active("voice-race"))
-        .unwrap();
+    configure().unwrap();
     assert!(control
-        .with_running(|| { service.reserve_interaction("voice-race", GooseMode::Auto) })
+        .with_running(|| service.reserve_interaction("voice-race", GooseMode::Auto))
         .is_err());
-    control.resume().unwrap();
+    if armed {
+        control
+            .set_response_breakpoint(false, || false, || false)
+            .unwrap();
+    } else {
+        control.resume().unwrap();
+    }
     let reservation = control
         .with_running(|| service.reserve_interaction("voice-race", GooseMode::Auto))
         .unwrap()
         .unwrap();
-    assert!(control
-        .request_pause(|| runs.live_active("voice-race"))
-        .is_err());
+    assert!(configure().is_err());
     drop(reservation);
 }
 

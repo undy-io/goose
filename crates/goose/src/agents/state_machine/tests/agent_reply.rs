@@ -1759,10 +1759,14 @@ async fn paused_parent_persists_its_admitted_delegate_group_before_acknowledging
             }
         }
     }
-    for cancelled in [false, true] {
+    for (cancelled, armed) in [(false, false), (true, false), (false, true)] {
         let (services, api, session_id, _temp_dir) = agent_with_dummy_api().await?;
         let _env = openai_env_for(&api);
         enable_summon(&services, &session_id).await?;
+        if armed {
+            services.attach_session(&session_id, 1, attachment()).await;
+            services.control_response_breakpoint(&session_id, true)?;
+        }
         api.on("hand off two").calls([
             (
                 "first",
@@ -1786,7 +1790,7 @@ async fn paused_parent_persists_its_admitted_delegate_group_before_acknowledging
         api.on("settled-one").reply("parent finished");
         let cancel = CancellationToken::new();
         let _release = Release(vec![first.clone(), second.clone()], cancel.clone());
-        let reply = tokio::spawn({
+        let reply = tokio_util::task::AbortOnDropHandle::new(tokio::spawn({
             let services = services.clone();
             let session_id = session_id.clone();
             let cancel = cancel.clone();
@@ -1805,7 +1809,44 @@ async fn paused_parent_persists_its_admitted_delegate_group_before_acknowledging
                     .try_collect::<Vec<_>>()
                     .await
             }
-        });
+        }));
+        if armed {
+            tokio::time::timeout(Duration::from_secs(15), async {
+                while services.control_status(&session_id).unwrap().phase
+                    != SessionControlPhase::Paused
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .context("delegate proposal response breakpoint")?;
+            let receipt = services
+                .control_status(&session_id)?
+                .response_references
+                .unwrap();
+            let mut calls = Vec::new();
+            for reference in receipt {
+                let row = services
+                    .session_manager
+                    .read_stored_message(&session_id, &reference)
+                    .await?;
+                calls.extend(
+                    row.message
+                        .get_tool_request_ids()
+                        .into_iter()
+                        .map(str::to_owned),
+                );
+            }
+            calls.sort();
+            assert_eq!(calls, ["first", "second"]);
+            assert_eq!(
+                api.call_count(),
+                1,
+                "no child inference starts behind the proposal hold"
+            );
+            assert!(!reply.is_finished());
+            services.control_resume(&session_id)?;
+        }
         let (first, second, first_output, second_output) =
             tokio::time::timeout(Duration::from_secs(15), async {
                 tokio::select! {
@@ -1866,6 +1907,26 @@ async fn paused_parent_persists_its_admitted_delegate_group_before_acknowledging
             );
         }
         assert_eq!(api.call_count(), 3, "parent inference must wait for resume");
+        let mut child_outcome_references = Vec::new();
+        if armed {
+            assert!(
+                services
+                    .control_status(&session_id)?
+                    .response_references
+                    .is_none(),
+                "delegate drainage must not publish an inference receipt"
+            );
+            child_outcome_references = services
+                .session_manager
+                .list_stored_messages(&session_id, None, 100)
+                .await?
+                .messages
+                .into_iter()
+                .filter(|row| row.message.as_concat_text().starts_with("Subagent "))
+                .map(|row| row.reference)
+                .collect();
+            assert_eq!(child_outcome_references.len(), 2);
+        }
         if cancelled {
             tokio::time::timeout(Duration::from_secs(15), reply)
                 .await
@@ -1875,6 +1936,34 @@ async fn paused_parent_persists_its_admitted_delegate_group_before_acknowledging
             continue;
         }
         services.control_resume(&session_id)?;
+        if armed {
+            tokio::time::timeout(Duration::from_secs(15), async {
+                while services.control_status(&session_id).unwrap().phase
+                    != SessionControlPhase::Paused
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .context("parent follow-up response breakpoint")?;
+            let receipt = services
+                .control_status(&session_id)?
+                .response_references
+                .unwrap();
+            assert!(!receipt.is_empty());
+            for reference in receipt {
+                assert!(!child_outcome_references.contains(&reference));
+                let row = services
+                    .session_manager
+                    .read_stored_message(&session_id, &reference)
+                    .await?;
+                assert_eq!(row.message.as_concat_text(), "parent finished");
+            }
+            assert_eq!(api.call_count(), 4);
+            assert!(!reply.is_finished());
+            services.control_response_breakpoint(&session_id, false)?;
+            services.control_resume(&session_id)?;
+        }
         tokio::time::timeout(Duration::from_secs(15), reply)
             .await
             .context("resumed parent completion")???;

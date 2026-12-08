@@ -262,6 +262,14 @@ pub struct SessionControlResumeRequest {
     pub session_id: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, JsonRpcRequest)]
+#[request(method = "_goose/unstable/session/control/response_breakpoint", response = SessionControlResponse)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionControlResponseBreakpointRequest {
+    pub session_id: String,
+    pub enabled: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionControlPhase {
@@ -277,6 +285,8 @@ pub struct SessionControlResponse {
     pub phase: SessionControlPhase,
     pub active_run_id: Option<String>,
     pub held_input: bool,
+    pub pause_after_response: bool,
+    pub response_references: Option<Vec<String>>,
     pub detail: Option<String>,
 }
 

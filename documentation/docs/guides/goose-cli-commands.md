@@ -712,6 +712,7 @@ The management MCP exposes exactly these tools, each requiring native `sessionId
 | `session_status` | Control state |
 | `session_pause` | Request cooperative pause |
 | `session_resume` | Resume healthy paused execution |
+| `session_set_response_breakpoint` | Configure model-response holds |
 | `context_messages_list` | Body-free stored metadata |
 | `context_message_read` | Complete selected native message |
 | `context_instructions_read` | Persisted instruction values |
@@ -748,7 +749,8 @@ _goose/unstable/session/control/resume
 ```
 
 Each takes `{"sessionId":"native-session-id"}` and returns `sessionId`,
-`phase`, `activeRunId`, `heldInput` and `detail`. They address only sessions
+`phase`, `activeRunId`, `heldInput`, `detail`, `pauseAfterResponse` and nullable
+`responseReferences`. They address only sessions
 already owned by the live runtime; they do not load history, attach a client
 or start tools. Pause returns immediately. Poll status until `phase` is
 `paused`; `running` permits execution even when idle, and `pausing` means
@@ -803,6 +805,46 @@ does not terminate the logical ACP connection; explicit
 termination can abandon admitted work. Pause is process-local and never resumes
 automatically on disconnection. It excludes background naming and display labels;
 live voice and requested pause mutually refuse.
+
+`_goose/unstable/session/control/response_breakpoint` takes required `sessionId`
+and Boolean `enabled`, rejects unknown fields, and returns the same control state.
+The MCP equivalent is `session_set_response_breakpoint`. Default is disabled.
+Establish idle live ownership before arming for the first prompt; configuration
+does not load or activate a session. A healthy idle session or acknowledged pause
+accepts configuration; executing, settling, mutating or live-voice sessions refuse.
+Armed idle sessions resist eviction and retain their control across close/reload.
+Arming and live voice mutually refuse. Mode and receipts are process-local.
+
+When armed, each ordinary parent inference requests pause after its complete
+application is persisted, before subsequent tool checks, hooks, approval
+registration, tool effects or Stop/retry processing. Existing delegate settlement
+still precedes acknowledgement. The original prompt/run stays open.
+`responseReferences` lists every committed append occurrence from that inference
+application, in order, including multi-message or error/empty-response records;
+it excludes delegate drainage and finalization. These are mutable storage
+occurrences, not snapshots or native message IDs. Incomplete settlement hides them.
+
+Wait for acknowledged `paused` state with a receipt **or original prompt
+completion**. After observing a run start, its disappearance also ends the wait;
+an initial null `activeRunId` is not completion. Inspect/edit through the existing
+context operations. Removing the complete receipt permits eligible regeneration;
+edited tool calls still pass ordinary native hooks and approval. Notifications
+already streamed are not retracted, and native streamed stop-reason handling is
+unchanged. Background naming/label inference is outside this breakpoint.
+
+Disabling preserves the current pause and receipt. Successful resume clears the
+receipt and wakes execution. Resume targets the current hold: after a lost reply,
+inspect status and its receipt before deciding whether another resume is intended,
+because repeating it can release a newer hold. Completion, returned error or
+cancellation clears the receipt and machine capability knowledge while leaving
+requested pause intact.
+Read the original prompt result, then resume before submitting another prompt.
+A known unsupported machine refuses enabling synchronously without changing its
+prompt; unresolved provider capability is checked during preparation, including
+rebuilds after approval answers. A refusal can follow saved input, submission hooks
+or an already-submitted approval. Providers managing hidden context
+are unsupported. Disable or correct the provider before explicit resubmission;
+configuration adds no automatic retry or undo of input, usage or external effects.
 
 Stored context inspection uses three additional private requests:
 

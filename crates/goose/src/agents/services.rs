@@ -399,6 +399,24 @@ impl StateMachineServices {
         })
     }
 
+    pub(crate) fn control_response_breakpoint(
+        &self,
+        session_id: &str,
+        enabled: bool,
+    ) -> Result<goose_sdk_types::custom_requests::SessionControlResponse> {
+        self.runtime.with_owned_control(session_id, |control| {
+            control.set_response_breakpoint(
+                enabled,
+                || {
+                    self.runtime.runs.is_active(session_id)
+                        || self.runtime.confirmations.has_active_turn(session_id)
+                },
+                || self.runtime.runs.live_active(session_id),
+            )?;
+            Ok(control.snapshot(session_id, self.runtime.runs.agent_run_id(session_id)))
+        })
+    }
+
     pub(crate) async fn release_tool_session(&self, session_id: &str) {
         self.platform_extensions.release(session_id);
         self.extension_manager.release(session_id).await;
@@ -1344,7 +1362,7 @@ impl StateMachineServices {
         cancel: CancellationToken,
         execution: &'a ExecutionGuard,
     ) -> Result<BoxStream<'a, Result<AgentEvent>>> {
-        execution.boundary(&cancel);
+        execution.preparation_boundary(&cancel);
         let Some(mut work) = execution.control().admit(&cancel).await? else {
             execution.unsettled();
             let snapshot = self
@@ -1380,6 +1398,7 @@ impl StateMachineServices {
         let session_manager = self.session_manager.clone();
         let session_id = session_config.id.clone();
         let provider = work.check(self.provider(&session_id).await)?;
+        work.check(execution.prepare_provider(provider.manages_own_context(), &cancel))?;
         let model_config =
             work.check(self.effective_model_config_for_session(&session_id).await)?;
 
@@ -1955,9 +1974,9 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn paused_session_survives_native_lru_pressure() {
+        async fn paused_or_armed_session_survives_native_lru_pressure() {
             let temp_dir = TempDir::new().unwrap();
-            let services = test_services(&temp_dir, 2);
+            let services = test_services(&temp_dir, 3);
             services
                 .attach_session("paused", 1, attachment("client"))
                 .await;
@@ -1967,14 +1986,58 @@ mod tests {
                 .request_pause(|| false)
                 .unwrap();
             services
+                .attach_session("armed", 1, attachment("client"))
+                .await;
+            services.control_response_breakpoint("armed", true).unwrap();
+            services
                 .attach_session("idle", 1, attachment("client"))
                 .await;
             services
                 .attach_session("recent", 1, attachment("client"))
                 .await;
             assert!(services.runtime.is_attached("paused", 1));
+            assert!(services.runtime.is_attached("armed", 1));
             assert!(services.runtime.is_attached("recent", 1));
             assert!(!services.runtime.is_attached("idle", 1));
+        }
+
+        #[tokio::test]
+        async fn response_breakpoint_respects_native_owners_and_remains_disableable_after_close() {
+            let temp_dir = TempDir::new().unwrap();
+            let services = test_services(&temp_dir, 100);
+            services
+                .attach_session("armed", 1, attachment("client"))
+                .await;
+            let turn = services.hold_turn_for_test("armed");
+            assert!(services.control_response_breakpoint("armed", true).is_err());
+            drop(turn);
+            let cancel = tokio_util::sync::CancellationToken::new();
+            assert!(services
+                .runtime
+                .runs
+                .start_prompt_run("armed", "original".into(), cancel.clone())
+                .is_ok());
+            assert!(services.control_response_breakpoint("armed", true).is_err());
+            assert_eq!(
+                services.runtime.runs.agent_run_id("armed").as_deref(),
+                Some("original")
+            );
+            assert!(!cancel.is_cancelled());
+            assert!(services.runtime.runs.remove_agent_run("armed", "original"));
+            services.control_response_breakpoint("armed", true).unwrap();
+
+            assert!(services.detach_session("armed", 1).await);
+            assert!(!services.runtime.is_open("armed"));
+            let status = services.control_status("armed").unwrap();
+            assert!(status.pause_after_response);
+            assert!(status.detail.is_none());
+            assert!(status.response_references.is_none());
+            assert!(
+                !services
+                    .control_response_breakpoint("armed", false)
+                    .unwrap()
+                    .pause_after_response
+            );
         }
 
         #[tokio::test]

@@ -45,11 +45,15 @@ struct State {
     admitted: usize,
     mutation: Option<PausedMutationKind>,
     incomplete: Option<String>,
+    pause_after_response: bool,
+    response_references: Option<Vec<i64>>,
+    machine_supports_response_breakpoint: Option<bool>,
 }
 
 impl State {
     fn is_busy(&self) -> bool {
         self.pause_requested
+            || self.pause_after_response
             || self.executing
             || self.admitted != 0
             || self.mutation.is_some()
@@ -95,6 +99,12 @@ impl SessionControl {
             phase,
             active_run_id,
             held_input: false,
+            pause_after_response: state.pause_after_response,
+            response_references: state
+                .response_references
+                .as_ref()
+                .filter(|_| state.incomplete.is_none())
+                .map(|references| references.iter().map(i64::to_string).collect()),
             detail: state.incomplete.clone().or_else(|| {
                 state
                     .mutation
@@ -119,6 +129,7 @@ impl SessionControl {
             return Err(anyhow!("{} is in progress", kind.description()));
         }
         state.pause_requested = false;
+        state.response_references = None;
         drop(state);
         self.wake.notify_waiters();
         Ok(())
@@ -130,7 +141,43 @@ impl SessionControl {
         if state.pause_requested {
             return Err(anyhow!("session is paused"));
         }
+        if state.pause_after_response {
+            return Err(anyhow!("model-response breakpoints are enabled"));
+        }
         Ok(action())
+    }
+
+    pub(crate) fn set_response_breakpoint(
+        &self,
+        enabled: bool,
+        native_busy: impl FnOnce() -> bool,
+        live_active: impl FnOnce() -> bool,
+    ) -> Result<()> {
+        let mut state = self.state.lock().expect("session control poisoned");
+        Self::healthy(&state)?;
+        if live_active() {
+            return Err(anyhow!(
+                "cannot configure model-response breakpoints during live voice"
+            ));
+        }
+        let idle =
+            !state.executing && state.admitted == 0 && state.mutation.is_none() && !native_busy();
+        let paused = state.pause_requested
+            && state.boundary
+            && state.admitted == 0
+            && state.mutation.is_none();
+        if !idle && !paused {
+            return Err(anyhow!(
+                "model-response breakpoints require an idle session or acknowledged pause"
+            ));
+        }
+        if enabled && state.machine_supports_response_breakpoint == Some(false) {
+            return Err(anyhow!(
+                "model-response breakpoints are unavailable for providers managing their own context"
+            ));
+        }
+        state.pause_after_response = enabled;
+        Ok(())
     }
 
     pub(crate) fn is_pause_requested(&self) -> bool {
@@ -301,6 +348,7 @@ impl SessionControl {
                 .get_or_insert_with(|| "native session released before execution settled".into());
         }
         let retain = state.pause_requested
+            || state.pause_after_response
             || state.mutation.is_some()
             || state.incomplete.is_some()
             || native_active();
@@ -413,6 +461,52 @@ impl ExecutionGuard {
         let mut state = control.state.lock().expect("session control poisoned");
         state.boundary = !cancel.is_cancelled();
     }
+    pub(crate) fn preparation_boundary(&self, cancel: &CancellationToken) {
+        let mut state = self
+            .control()
+            .state
+            .lock()
+            .expect("session control poisoned");
+        state.machine_supports_response_breakpoint = None;
+        state.boundary = !cancel.is_cancelled();
+    }
+    pub(crate) fn prepare_provider(
+        &self,
+        manages_own_context: bool,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let mut state = self
+            .control()
+            .state
+            .lock()
+            .expect("session control poisoned");
+        SessionControl::healthy(&state)?;
+        state.machine_supports_response_breakpoint = Some(!manages_own_context);
+        if state.pause_after_response && manages_own_context && !cancel.is_cancelled() {
+            state.pause_requested = true;
+            return Err(anyhow!(
+                "model-response breakpoints are unavailable for providers managing their own context; disable the breakpoint or select another provider before resubmitting"
+            ));
+        }
+        Ok(())
+    }
+    pub(crate) fn publish_response(
+        &self,
+        references: Vec<i64>,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let mut state = self
+            .control()
+            .state
+            .lock()
+            .expect("session control poisoned");
+        SessionControl::healthy(&state)?;
+        if state.pause_after_response && !cancel.is_cancelled() {
+            state.response_references = Some(references);
+            state.pause_requested = true;
+        }
+        Ok(())
+    }
     pub(crate) fn unsettled(&self) {
         self.0
             .as_ref()
@@ -426,6 +520,8 @@ impl ExecutionGuard {
         let control = self.0.take().unwrap();
         let mut state = control.state.lock().expect("session control poisoned");
         state.executing = false;
+        state.response_references = None;
+        state.machine_supports_response_breakpoint = None;
         state.boundary = true;
     }
 }
@@ -434,6 +530,8 @@ impl Drop for ExecutionGuard {
         if let Some(control) = self.0.take() {
             let mut state = control.state.lock().expect("session control poisoned");
             state.executing = false;
+            state.response_references = None;
+            state.machine_supports_response_breakpoint = None;
             state.boundary = false;
             state
                 .incomplete
@@ -447,6 +545,146 @@ impl Drop for ExecutionGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn response_breakpoint_configuration_requires_idle_or_acknowledged_pause() {
+        let control = Arc::new(SessionControl::default());
+        let set = |enabled| control.set_response_breakpoint(enabled, || false, || false);
+        set(true).unwrap();
+        set(true).unwrap();
+        assert!(control.is_busy());
+        assert!(!control.retire_if_idle(|| false));
+        assert!(control
+            .with_running(|| panic!("armed voice reserved"))
+            .is_err());
+        assert!(control
+            .set_response_breakpoint(true, || true, || false)
+            .is_err());
+        assert!(control
+            .set_response_breakpoint(true, || false, || true)
+            .is_err());
+        let execution = control.begin_execution();
+        assert!(set(false).is_err());
+        let work = execution.try_step().unwrap().unwrap();
+        control.request_pause(|| false).unwrap();
+        execution.boundary(&CancellationToken::new());
+        assert!(set(false).is_err());
+        work.complete();
+        set(false).unwrap();
+        let edit = control
+            .try_mutation(PausedMutationKind::Edit, || true)
+            .unwrap()
+            .unwrap();
+        assert!(set(true).is_err());
+        edit.complete();
+        set(true).unwrap();
+        execution.complete();
+        control.mark_incomplete("earlier failure");
+        assert!(set(false)
+            .unwrap_err()
+            .to_string()
+            .contains("earlier failure"));
+    }
+
+    #[test]
+    fn response_receipt_is_published_before_settlement_and_cleared_on_continuation() {
+        let control = Arc::new(SessionControl::default());
+        control
+            .set_response_breakpoint(true, || false, || false)
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let execution = control.begin_execution();
+        let work = execution.try_step().unwrap().unwrap();
+        execution.publish_response(vec![11, 12], &cancel).unwrap();
+        assert_eq!(
+            control.snapshot("session", None).phase,
+            SessionControlPhase::Pausing
+        );
+        work.complete();
+        execution.boundary(&cancel);
+        let status = control.snapshot("session", None);
+        assert_eq!(status.phase, SessionControlPhase::Paused);
+        assert_eq!(
+            status.response_references,
+            Some(vec!["11".into(), "12".into()])
+        );
+        let edit = control
+            .try_mutation(PausedMutationKind::Edit, || true)
+            .unwrap()
+            .unwrap();
+        assert!(control.resume().is_err());
+        assert_eq!(
+            control.snapshot("session", None).response_references,
+            status.response_references
+        );
+        edit.complete();
+        control
+            .set_response_breakpoint(false, || true, || false)
+            .unwrap();
+        assert_eq!(
+            control.snapshot("session", None).response_references,
+            status.response_references
+        );
+        control.resume().unwrap();
+        assert!(control
+            .snapshot("session", None)
+            .response_references
+            .is_none());
+        execution.publish_response(vec![13], &cancel).unwrap();
+        assert!(!control.is_pause_requested());
+        execution.boundary(&cancel);
+        control.request_pause(|| false).unwrap();
+        control
+            .set_response_breakpoint(true, || true, || false)
+            .unwrap();
+        control.resume().unwrap();
+        cancel.cancel();
+        execution.publish_response(vec![14], &cancel).unwrap();
+        assert!(!control.is_pause_requested());
+        execution.complete();
+    }
+
+    #[test]
+    fn response_breakpoint_capability_and_execution_cleanup_have_one_owner() {
+        let control = Arc::new(SessionControl::default());
+        let cancel = CancellationToken::new();
+        let execution = control.begin_execution();
+        execution.prepare_provider(true, &cancel).unwrap();
+        control.request_pause(|| false).unwrap();
+        execution.boundary(&cancel);
+        assert!(control
+            .set_response_breakpoint(true, || true, || false)
+            .is_err());
+        execution.preparation_boundary(&cancel);
+        control
+            .set_response_breakpoint(true, || true, || false)
+            .unwrap();
+        assert!(execution.prepare_provider(true, &cancel).is_err());
+        cancel.cancel();
+        execution.prepare_provider(true, &cancel).unwrap();
+        execution.complete();
+        let status = control.snapshot("session", None);
+        assert_eq!(status.phase, SessionControlPhase::Paused);
+        assert!(status.response_references.is_none());
+        control
+            .set_response_breakpoint(true, || false, || false)
+            .unwrap();
+        control.resume().unwrap();
+        let execution = control.begin_execution();
+        execution
+            .publish_response(vec![15], &CancellationToken::new())
+            .unwrap();
+        control.mark_incomplete("first failure");
+        assert!(control
+            .snapshot("session", None)
+            .response_references
+            .is_none());
+        drop(execution);
+        assert_eq!(
+            control.snapshot("session", None).detail.as_deref(),
+            Some("first failure")
+        );
+    }
 
     #[test]
     fn ordinary_prompt_admission_orders_health_cancellation_and_pause() {

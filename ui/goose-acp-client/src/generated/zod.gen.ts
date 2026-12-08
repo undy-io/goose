@@ -438,6 +438,8 @@ export const zSessionControlResponse_unstable = z.object({
     phase: zSessionControlPhase,
     activeRunId: z.string().nullish(),
     heldInput: z.boolean(),
+    pauseAfterResponse: z.boolean(),
+    responseReferences: z.array(z.string()).nullish(),
     detail: z.string().nullish()
 });
 
@@ -447,6 +449,11 @@ export const zSessionControlPauseRequest_unstable = z.object({
 
 export const zSessionControlResumeRequest_unstable = z.object({
     sessionId: z.string()
+});
+
+export const zSessionControlResponseBreakpointRequest_unstable = z.object({
+    sessionId: z.string(),
+    enabled: z.boolean()
 });
 
 /**
@@ -2563,6 +2570,7 @@ export const zExtRequest = z.object({
             zSessionControlStatusRequest_unstable,
             zSessionControlPauseRequest_unstable,
             zSessionControlResumeRequest_unstable,
+            zSessionControlResponseBreakpointRequest_unstable,
             zStoredContextCompactRequest_unstable,
             zStoredContextRecalculateRequest_unstable,
             zStoredContextMessagesListRequest_unstable,

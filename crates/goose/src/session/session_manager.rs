@@ -626,7 +626,17 @@ impl SessionManager {
     }
 
     pub async fn add_message(&self, id: &str, message: &Message) -> Result<()> {
-        self.storage.add_message(id, message).await
+        self.add_message_with_reference(id, message)
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn add_message_with_reference(
+        &self,
+        id: &str,
+        message: &Message,
+    ) -> Result<i64> {
+        self.storage.add_message_with_reference(id, message).await
     }
 
     pub async fn replace_conversation(&self, id: &str, conversation: &Conversation) -> Result<()> {
@@ -2470,7 +2480,7 @@ impl SessionStorage {
         Ok((Conversation::new_unvalidated(messages), references))
     }
 
-    async fn add_message(&self, session_id: &str, message: &Message) -> Result<()> {
+    async fn add_message_with_reference(&self, session_id: &str, message: &Message) -> Result<i64> {
         let pool = self.pool().await?;
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
 
@@ -2501,7 +2511,7 @@ impl SessionStorage {
             .clone()
             .unwrap_or_else(|| format!("msg_{}_{}", session_id, uuid::Uuid::new_v4()));
 
-        sqlx::query(
+        let reference = sqlx::query(
             r#"
             INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp, metadata_json, message_order)
             VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -2515,7 +2525,8 @@ impl SessionStorage {
         .bind(metadata_json)
         .bind(order)
         .execute(&mut *tx)
-        .await?;
+        .await?
+        .last_insert_rowid();
 
         if !response_ids.is_empty() {
             Self::drop_resolved_advertised_tools(&mut tx, session_id, &response_ids).await?;
@@ -2527,7 +2538,7 @@ impl SessionStorage {
             .await?;
 
         tx.commit().await?;
-        Ok(())
+        Ok(reference)
     }
 
     async fn drop_resolved_advertised_tools(
@@ -3847,6 +3858,122 @@ mod tests {
             .map(Message::as_concat_text)
             .collect();
         assert_eq!(texts, ["appended first", "built first"]);
+    }
+
+    #[tokio::test]
+    async fn append_references_identify_committed_occurrences() -> Result<()> {
+        let root = TempDir::new()?;
+        let sm = SessionManager::new(root.path().to_path_buf());
+        let session_id = new_session(&sm).await;
+        let other_session_id = new_session(&sm).await;
+        let mut messages = [
+            Message::assistant().with_id("shared").with_text("first"),
+            Message::assistant().with_id("shared").with_text("second"),
+            Message::user().with_text("generated native ID"),
+        ];
+        let created = 1_700_000_010;
+        let mut references = Vec::new();
+        for (index, message) in messages.iter_mut().enumerate() {
+            message.created = created - index as i64 * 10;
+            references.push(sm.add_message_with_reference(&session_id, message).await?);
+        }
+        assert!(references.iter().all(|reference| *reference > 0));
+        assert_eq!(references.iter().collect::<HashSet<_>>().len(), 3);
+        assert!(messages[2].id.is_none());
+
+        let page = sm.list_stored_messages(&session_id, None, 100).await?;
+        assert!(page.next_cursor.is_none());
+        assert_eq!(
+            page.messages
+                .iter()
+                .map(|stored| stored.reference.clone())
+                .collect::<Vec<_>>(),
+            references.iter().map(i64::to_string).collect::<Vec<_>>()
+        );
+        for (index, (reference, message)) in references.iter().zip(&messages).enumerate() {
+            let stored = sm
+                .read_stored_message(&session_id, &reference.to_string())
+                .await?;
+            assert_eq!(stored.reference, reference.to_string());
+            assert_eq!(stored.order, index as i64);
+            assert_eq!(stored.message.role, message.role);
+            assert_eq!(stored.message.content, message.content);
+            assert_eq!(stored.message.created, created);
+            if message.id.is_some() {
+                assert_eq!(stored.message.id, message.id);
+            } else {
+                assert!(stored.message.id.is_some());
+            }
+            let error = sm
+                .read_stored_message(&other_session_id, &reference.to_string())
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<StoredContextError>(),
+                Some(StoredContextError::MessageNotFound)
+            ));
+        }
+        let loaded = sm.get_session(&session_id, true).await?;
+        assert_eq!(loaded.stored_message_references, Some(references));
+        assert_eq!(
+            loaded
+                .conversation
+                .unwrap()
+                .messages()
+                .iter()
+                .map(Message::as_concat_text)
+                .collect::<Vec<_>>(),
+            ["first", "second", "generated native ID"]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn refused_append_returns_no_reference_or_partial_changes() -> Result<()> {
+        let root = TempDir::new()?;
+        let sm = SessionManager::new(root.path().to_path_buf());
+        let session_id = new_session(&sm).await;
+        sm.add_message(&session_id, &Message::user().with_text("retained"))
+            .await?;
+        let pool = sm.storage().pool().await?;
+        sqlx::query("UPDATE sessions SET updated_at = '2000-01-01 00:00:00' WHERE id = ?")
+            .bind(&session_id)
+            .execute(pool)
+            .await?;
+        let before = sm.get_session(&session_id, true).await?;
+        sqlx::query(
+            "CREATE TRIGGER refuse_append AFTER INSERT ON messages \
+             BEGIN SELECT RAISE(FAIL, 'append reference refused'); END",
+        )
+        .execute(pool)
+        .await?;
+
+        let error = sm
+            .add_message_with_reference(&session_id, &Message::assistant().with_text("refused"))
+            .await
+            .unwrap_err();
+        assert!(error.downcast_ref::<sqlx::Error>().is_some());
+        assert!(error.to_string().contains("append reference refused"));
+        sqlx::query("DROP TRIGGER refuse_append")
+            .execute(pool)
+            .await?;
+        let after = sm.get_session(&session_id, true).await?;
+        assert_eq!(after.conversation, before.conversation);
+        assert_eq!(
+            after.stored_message_references,
+            before.stored_message_references
+        );
+        assert_eq!(after.updated_at, before.updated_at);
+
+        let reference = sm
+            .add_message_with_reference(&session_id, &Message::assistant().with_text("accepted"))
+            .await?;
+        let page = sm.list_stored_messages(&session_id, None, 100).await?;
+        assert_eq!(page.messages.len(), 2);
+        assert_eq!(page.messages[1].reference, reference.to_string());
+        assert_eq!(page.messages[1].order, 1);
+        assert_eq!(page.messages[1].message.as_concat_text(), "accepted");
+        Ok(())
     }
 
     #[tokio::test]

@@ -174,6 +174,7 @@ import type {
   ScanRecipeResponse_unstable,
   ScheduleRecipeRequest_unstable,
   SessionControlPauseRequest_unstable,
+  SessionControlResponseBreakpointRequest_unstable,
   SessionControlResponse_unstable,
   SessionControlResumeRequest_unstable,
   SessionControlStatusRequest_unstable,
@@ -441,6 +442,18 @@ export class GooseExtClient {
   ): Promise<SessionControlResponse_unstable> {
     const raw = await this.conn.request(
       "_goose/unstable/session/control/resume",
+      params,
+    );
+    return zSessionControlResponse_unstable.parse(
+      raw,
+    ) as SessionControlResponse_unstable;
+  }
+
+  async sessionControlResponseBreakpoint_unstable(
+    params: SessionControlResponseBreakpointRequest_unstable,
+  ): Promise<SessionControlResponse_unstable> {
+    const raw = await this.conn.request(
+      "_goose/unstable/session/control/response_breakpoint",
       params,
     );
     return zSessionControlResponse_unstable.parse(

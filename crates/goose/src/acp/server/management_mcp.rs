@@ -63,6 +63,17 @@ impl ManagementMcp {
         result(session_control::session_control_resume(&self.services, req))
     }
 
+    #[tool(description = "Enable or disable model-response breakpoints while idle or paused.")]
+    fn session_set_response_breakpoint(
+        &self,
+        Parameters(req): Parameters<SessionControlResponseBreakpointRequest>,
+    ) -> CallToolResult {
+        result(session_control::session_control_response_breakpoint(
+            &self.services,
+            req,
+        ))
+    }
+
     #[tool(description = "List body-free metadata for stored message occurrences.")]
     async fn context_messages_list(
         &self,

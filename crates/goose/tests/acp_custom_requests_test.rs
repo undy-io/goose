@@ -1473,6 +1473,102 @@ async fn seed_policy_session(
 }
 
 #[test]
+#[serial]
+fn response_breakpoint_configuration_round_trips_through_stdio() {
+    write_acp_global_config(DEFAULT_ACP_TEST_CONFIG);
+    run_test(async {
+        let root = tempfile::tempdir().unwrap();
+        let mut conn = explicit_connection(root.path()).await;
+        let SessionData { session, .. } = conn.new_session().await.unwrap();
+        let id = session.session_id().0.to_string();
+        let method = "_goose/unstable/session/control/response_breakpoint";
+        for malformed in [
+            serde_json::json!({"sessionId":id}),
+            serde_json::json!({"sessionId":id,"enabled":null}),
+            serde_json::json!({"sessionId":id,"enabled":"true"}),
+            serde_json::json!({"sessionId":id,"enabled":1}),
+            serde_json::json!({"enabled":true}),
+            serde_json::json!({"sessionId":id,"enabled":true,"extra":false}),
+        ] {
+            assert_eq!(
+                send_custom(conn.cx(), method, malformed)
+                    .await
+                    .unwrap_err()
+                    .code,
+                agent_client_protocol::ErrorCode::InvalidParams
+            );
+        }
+        for enabled in [true, true, false] {
+            let response = send_custom(
+                conn.cx(),
+                method,
+                serde_json::json!({"sessionId":id, "enabled":enabled}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response["sessionId"], id);
+            assert_eq!(response["pauseAfterResponse"], enabled);
+            assert_eq!(response["phase"], "running");
+            assert_eq!(response["heldInput"], false);
+            assert!(response["responseReferences"].is_null());
+        }
+        let error = send_custom(
+            conn.cx(),
+            method,
+            serde_json::json!({"sessionId":"unowned", "enabled":true}),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("not owned by the live runtime"));
+        let status_error = send_custom(
+            conn.cx(),
+            "_goose/unstable/session/control/status",
+            serde_json::json!({"sessionId":"unowned"}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            serde_json::to_value(error).unwrap(),
+            serde_json::to_value(status_error).unwrap()
+        );
+    });
+}
+
+#[test]
+fn response_breakpoint_wire_shape_matches_its_schema() {
+    use goose_sdk_types::custom_requests::{
+        SessionControlResponse, SessionControlResponseBreakpointRequest,
+    };
+    use serde_json::json;
+    let request = json!({"sessionId":"session", "enabled":false});
+    let decoded: SessionControlResponseBreakpointRequest =
+        serde_json::from_value(request.clone()).unwrap();
+    assert_eq!(serde_json::to_value(decoded).unwrap(), request);
+    let schema = serde_json::to_value(schemars::schema_for!(
+        SessionControlResponseBreakpointRequest
+    ))
+    .unwrap();
+    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(schema["properties"]["enabled"]["type"], "boolean");
+    let required = schema["required"].as_array().unwrap();
+    assert!(required.contains(&json!("sessionId")) && required.contains(&json!("enabled")));
+    let response_schema =
+        serde_json::to_value(schemars::schema_for!(SessionControlResponse)).unwrap();
+    let reference_types = response_schema["properties"]["responseReferences"]["type"]
+        .as_array()
+        .unwrap();
+    assert!(reference_types.contains(&json!("array")) && reference_types.contains(&json!("null")));
+    for references in [json!(null), json!(["17", "21"])] {
+        let response = json!({"sessionId":"session", "phase":"paused", "activeRunId":"run",
+            "heldInput":false, "pauseAfterResponse":true, "responseReferences":references, "detail":null});
+        let decoded: SessionControlResponse = serde_json::from_value(response.clone()).unwrap();
+        let serialized = serde_json::to_value(decoded).unwrap();
+        assert_eq!(serialized.get("responseReferences"), Some(&references));
+        assert_eq!(serialized, response);
+    }
+}
+
+#[test]
 fn stored_context_edit_wire_shape_matches_its_schema() {
     use goose_sdk_types::custom_requests::{StoredContextEditRequest, StoredContextEditResponse};
     use serde_json::json;
@@ -1858,6 +1954,15 @@ fn test_compaction_early_refusals_do_not_activate_stored_sessions() {
                 assert_eq!(error.code, ErrorCode::InvalidRequest);
                 assert!(error.to_string().contains("not owned by the live runtime"));
             }
+            let error = send_custom(
+                conn.cx(),
+                "_goose/unstable/session/control/response_breakpoint",
+                json!({"sessionId":id,"enabled":true}),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.code, ErrorCode::InternalError);
+            assert!(error.to_string().contains("not owned by the live runtime"));
             assert!(send_custom(
                 conn.cx(),
                 "_goose/unstable/session/control/status",

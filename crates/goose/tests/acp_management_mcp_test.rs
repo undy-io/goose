@@ -128,6 +128,10 @@ async fn management_inventory_and_calls_reuse_native_context_contracts() {
             schema_for_input::<SessionControlResumeRequest>().unwrap(),
         ),
         (
+            "session_set_response_breakpoint",
+            schema_for_input::<SessionControlResponseBreakpointRequest>().unwrap(),
+        ),
+        (
             "context_messages_list",
             schema_for_input::<StoredContextMessagesListRequest>().unwrap(),
         ),
@@ -167,6 +171,20 @@ async fn management_inventory_and_calls_reuse_native_context_contracts() {
             "context_recalculate",
             json!({"sessionId":id,"reference":"1","inputReferences":null}),
         ),
+        ("session_set_response_breakpoint", json!({"sessionId":id})),
+        (
+            "session_set_response_breakpoint",
+            json!({"sessionId":id,"enabled":null}),
+        ),
+        (
+            "session_set_response_breakpoint",
+            json!({"sessionId":id,"enabled":"true"}),
+        ),
+        ("session_set_response_breakpoint", json!({"enabled":true})),
+        (
+            "session_set_response_breakpoint",
+            json!({"sessionId":id,"enabled":true,"extra":true}),
+        ),
     ] {
         let failure = call(&client, name, arguments).await;
         assert_eq!(failure.is_error, Some(true));
@@ -180,6 +198,16 @@ async fn management_inventory_and_calls_reuse_native_context_contracts() {
     let request = json!({"sessionId":id});
     let unowned = invoke(&client, "session_status", request.clone(), true).await;
     assert_eq!(unowned["error"]["code"], -32603);
+    assert_eq!(
+        invoke(
+            &client,
+            "session_set_response_breakpoint",
+            json!({"sessionId":id,"enabled":true}),
+            true
+        )
+        .await,
+        unowned
+    );
     let before = manager.get_session(id, true).await.unwrap();
     let page = invoke(&client, "context_messages_list", request.clone(), false).await;
     assert_eq!(page["messages"].as_array().unwrap().len(), 3);
@@ -236,6 +264,32 @@ async fn management_inventory_and_calls_reuse_native_context_contracts() {
     assert_eq!(running["phase"], "running");
     assert_eq!(running["heldInput"], false);
     assert!(running["activeRunId"].is_null());
+    assert_eq!(running["pauseAfterResponse"], false);
+    assert_eq!(running.get("responseReferences"), Some(&Value::Null));
+    let armed = invoke(
+        &client,
+        "session_set_response_breakpoint",
+        json!({"sessionId":id,"enabled":true}),
+        false,
+    )
+    .await;
+    assert_eq!(armed["pauseAfterResponse"], true);
+    assert_eq!(armed["phase"], "running");
+    assert_eq!(armed.get("responseReferences"), Some(&Value::Null));
+    assert_eq!(
+        invoke(&client, "session_status", request.clone(), false).await,
+        armed
+    );
+    assert_eq!(
+        invoke(
+            &client,
+            "session_set_response_breakpoint",
+            json!({"sessionId":id,"enabled":false}),
+            false
+        )
+        .await,
+        running
+    );
     let edit = json!({"sessionId":id,"operations":[],"instructions":{"systemPromptOverride":null,"systemPromptExtras":[{"key":"zeta","text":"edited"},{"key":"alpha","text":"last"}]}});
     assert_eq!(
         invoke(&client, "context_edit", edit.clone(), true).await["error"]["code"],

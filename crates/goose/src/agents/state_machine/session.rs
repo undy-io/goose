@@ -57,14 +57,14 @@ impl SessionLoader<Session> for SessionManager {
     }
 }
 
-#[async_trait]
-impl EffectHandler<Session, GooseEffect> for SessionManager {
-    async fn apply_effects(
+impl SessionManager {
+    async fn apply_effects_with_references(
         &self,
         session: &Session,
         effects: &mut [GooseEffect],
         emit: &Emitter,
-    ) -> Result<()> {
+    ) -> Result<Vec<i64>> {
+        let mut references = Vec::new();
         for effect in effects.iter_mut() {
             effect.ensure_message_ids();
         }
@@ -73,7 +73,10 @@ impl EffectHandler<Session, GooseEffect> for SessionManager {
         for effect in effects.iter_mut() {
             match effect {
                 GooseEffect::Conversation(ConversationEffect::AppendMessage(message)) => {
-                    self.add_message(&session.id, message).await?;
+                    references.push(
+                        self.add_message_with_reference(&session.id, message)
+                            .await?,
+                    );
                 }
                 GooseEffect::Conversation(ConversationEffect::ReplaceConversation(
                     conversation,
@@ -205,7 +208,21 @@ impl EffectHandler<Session, GooseEffect> for SessionManager {
                 _ => {}
             }
         }
-        Ok(())
+        Ok(references)
+    }
+}
+
+#[async_trait]
+impl EffectHandler<Session, GooseEffect> for SessionManager {
+    async fn apply_effects(
+        &self,
+        session: &Session,
+        effects: &mut [GooseEffect],
+        emit: &Emitter,
+    ) -> Result<()> {
+        self.apply_effects_with_references(session, effects, emit)
+            .await
+            .map(|_| ())
     }
 }
 
@@ -214,6 +231,23 @@ struct TurnRuntime<'a> {
     hook_manager: &'a HookManager,
     tool_snapshot: &'a StdMutex<Option<Arc<ToolSnapshot>>>,
     usage: std::sync::Mutex<goose_providers::conversation::token_usage::Usage>,
+    appended_references: StdMutex<Option<Vec<i64>>>,
+}
+
+impl TurnRuntime<'_> {
+    async fn apply_with_references(
+        &self,
+        machine: &super::StateMachine<'_, Session, GooseEffect>,
+        session: &Session,
+        effects: &mut [GooseEffect],
+        emit: &Emitter,
+    ) -> Result<Vec<i64>> {
+        *self.appended_references.lock().unwrap() = Some(Vec::new());
+        let applied = machine.apply(self, session, effects, emit).await;
+        let references = self.appended_references.lock().unwrap().take().unwrap();
+        applied?;
+        Ok(references)
+    }
 }
 
 #[async_trait]
@@ -231,8 +265,9 @@ impl EffectHandler<Session, GooseEffect> for TurnRuntime<'_> {
         effects: &mut [GooseEffect],
         emit: &Emitter,
     ) -> Result<()> {
-        self.session_manager
-            .apply_effects(session, effects, emit)
+        let references = self
+            .session_manager
+            .apply_effects_with_references(session, effects, emit)
             .await?;
         fire_post_tool_hooks(self.hook_manager, self.tool_snapshot, session, effects).await;
         let mut turn_usage = self.usage.lock().unwrap();
@@ -240,6 +275,9 @@ impl EffectHandler<Session, GooseEffect> for TurnRuntime<'_> {
             if let Some(usage) = self.session_manager.usage(effect) {
                 *turn_usage += usage;
             }
+        }
+        if let Some(capture) = self.appended_references.lock().unwrap().as_mut() {
+            *capture = references;
         }
         Ok(())
     }
@@ -354,6 +392,7 @@ pub(crate) async fn run(
         hook_manager,
         tool_snapshot,
         usage: Default::default(),
+        appended_references: Default::default(),
     };
     loop {
         let mut work = if let Some((execution, subagents)) = controlled {
@@ -394,13 +433,30 @@ pub(crate) async fn run(
             Some(work) => work.check(result)?,
             None => result?,
         };
-        let applied = machine
-            .apply(&runtime, &session, &mut result.effects, emit)
-            .await;
-        match &mut work {
+        let applied = if result.applied_step == Some(super::ops_llm::LLM_OPERATION_NAME) {
+            runtime
+                .apply_with_references(machine, &session, &mut result.effects, emit)
+                .await
+                .map(Some)
+        } else {
+            machine
+                .apply(&runtime, &session, &mut result.effects, emit)
+                .await
+                .map(|()| None)
+        };
+        let references = match &mut work {
             Some(work) => work.check(applied)?,
             None => applied?,
         };
+        if let (Some((execution, _)), Some(references)) = (controlled, references) {
+            if result.status != RunStatus::Cancelled {
+                let published = execution.publish_response(references, emit.cancel_token());
+                match &mut work {
+                    Some(work) => work.check(published)?,
+                    None => published?,
+                }
+            }
+        }
         if let Some(work) = work {
             work.complete();
         }

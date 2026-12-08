@@ -996,6 +996,71 @@ mod paused_management_compaction {
             .collect()
     }
 
+    #[tokio::test]
+    async fn acp_cancellation_settles_an_acknowledged_response_breakpoint() -> Result<()> {
+        let (pipeline, api) = test_pipeline().await?;
+        let services = pipeline.services().await.clone();
+        api.on("cancel the held response")
+            .calls([("held-call", ADD, value(11))]);
+        let (mut input, mut output, serving) = start_acp(&pipeline).await?;
+        let result: Result<()> = async {
+            load_acp(&pipeline, &mut input, &mut output).await?;
+            send_acp(
+                &mut input, 3,
+                "_goose/unstable/session/control/response_breakpoint",
+                json!({"sessionId":pipeline.session_id, "enabled":true}),
+            ).await?;
+            let (armed, _) = acp_response(&mut output, 3).await?;
+            assert_eq!(armed["result"]["pauseAfterResponse"], true, "{armed}");
+            prompt_acp(&mut input, 4, &pipeline.session_id, "cancel the held response").await?;
+            let held = tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    let status = services.control_status(&pipeline.session_id)?;
+                    if status.phase == SessionControlPhase::Paused && status.response_references.is_some() {
+                        break Ok::<_, anyhow::Error>(status);
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }).await??;
+            let run_id = held.active_run_id.unwrap();
+            let references = held.response_references.unwrap();
+            assert!(!references.is_empty());
+            let mut offered = false;
+            for reference in &references {
+                offered |= pipeline.session_manager.read_stored_message(&pipeline.session_id, reference).await?.message.is_tool_call();
+            }
+            assert!(offered);
+            assert_eq!(pipeline.calculator_total(), 0);
+            let notification = json!({"jsonrpc":"2.0", "method":"session/cancel", "params":{"sessionId":pipeline.session_id}});
+            input.write_all(format!("{notification}\n").as_bytes()).await?;
+            let (cancelled, updates) = acp_response(&mut output, 4).await?;
+            assert_eq!(cancelled["result"]["stopReason"], "cancelled", "{cancelled}");
+            assert_eq!(run_updates(&updates), vec![json!(run_id), Value::Null]);
+            let status = services.control_status(&pipeline.session_id)?;
+            assert_eq!(status.phase, SessionControlPhase::Paused);
+            assert!(status.pause_after_response);
+            assert!(status.active_run_id.is_none());
+            assert!(status.response_references.is_none());
+            assert!(status.detail.is_none());
+            let history = pipeline.session().await?.conversation.unwrap();
+            let interrupted = history.iter().flat_map(|message| &message.content).find_map(|content| match content {
+                MessageContent::ToolResponse(response) if response.id == "held-call" => Some(response),
+                _ => None,
+            }).expect("native cancellation persists the unexecuted call's outcome");
+            assert_eq!(interrupted.tool_result.as_ref().unwrap().is_error, Some(true));
+            assert_eq!(pipeline.calculator_total(), 0);
+            assert_eq!(api.call_count(), 1);
+            Ok(())
+        }.await;
+        services.runtime.runs.cancel_agent_run(&pipeline.session_id);
+        let shutdown = input.shutdown().await;
+        let served = tokio::time::timeout(Duration::from_secs(15), serving).await;
+        result?;
+        shutdown?;
+        served???;
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn acp_prompt_refuses_during_management_compaction_and_recalculation() -> Result<()> {
         use super::super::hooks_lifecycle::{HookTestEnv, RECORD_AND_ALLOW_SCRIPT};

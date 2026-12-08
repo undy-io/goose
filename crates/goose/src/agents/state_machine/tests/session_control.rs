@@ -3,15 +3,16 @@ use std::time::Duration;
 
 use anyhow::Result;
 use futures::TryStreamExt;
-use goose_sdk_types::custom_requests::SessionControlPhase;
+use goose_sdk_types::custom_requests::{SessionControlPhase, SessionControlResponse};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
 use super::calculator_extension::{value, ADD};
 use super::hooks_lifecycle::{HookTestEnv, RECORD_AND_ALLOW_SCRIPT};
-use super::pipeline::test_pipeline;
+use super::pipeline::{test_pipeline, TestPipeline};
 use crate::agents::{SessionConfig, StateMachineServices};
 use crate::conversation::message::Message;
+use crate::session::context_edit::{ContextEditOperation, ContextInstructions, StoredContextEdit};
 
 async fn observed(mut condition: impl FnMut() -> bool) {
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -44,6 +45,585 @@ fn start_reply(
             .try_collect()
             .await
     }))
+}
+
+async fn attach_services(pipeline: &TestPipeline) -> Arc<StateMachineServices> {
+    let services = pipeline.services().await.clone();
+    services
+        .attach_session(
+            &pipeline.session_id,
+            1,
+            crate::agents::Attachment {
+                client: crate::agents::extension_manager::ClientContext::new(
+                    &crate::agents::GoosePlatform::GooseCli,
+                    None,
+                ),
+                session_names: None,
+            },
+        )
+        .await;
+    services
+}
+
+async fn held_response(services: &StateMachineServices, id: &str) -> SessionControlResponse {
+    observed(|| {
+        let status = services.control_status(id).unwrap();
+        status.phase == SessionControlPhase::Paused && status.response_references.is_some()
+    })
+    .await;
+    services.control_status(id).unwrap()
+}
+
+#[tokio::test]
+async fn response_breakpoint_precedes_tool_hooks_and_holds_the_following_response() -> Result<()> {
+    let hooks = HookTestEnv::new("PreToolUse", RECORD_AND_ALLOW_SCRIPT);
+    let (pipeline, api) = test_pipeline().await?;
+    let pipeline = pipeline.with_hook_manager(hooks.hook_manager());
+    let services = attach_services(&pipeline).await;
+    let id = &pipeline.session_id;
+    services.control_response_breakpoint(id, true)?;
+    api.on("propose a tool").call(ADD, value(1));
+    api.on("result: 1").reply("finished after the tool");
+    let cancel = CancellationToken::new();
+    let _cancel_on_drop = cancel.clone().drop_guard();
+    let reply = start_reply(services.clone(), id.clone(), "propose a tool", cancel);
+
+    let first = held_response(&services, id).await;
+    assert!(first.pause_after_response);
+    assert!(!reply.is_finished());
+    assert_eq!(api.call_count(), 1);
+    assert_eq!(pipeline.calculator_total(), 0);
+    assert!(hooks.payloads().is_empty());
+    let references = first.response_references.unwrap();
+    assert!(!references.is_empty());
+    let mut offered = false;
+    for reference in &references {
+        offered |= pipeline
+            .session_manager
+            .read_stored_message(id, reference)
+            .await?
+            .message
+            .is_tool_call();
+    }
+    assert!(offered);
+
+    services.control_resume(id)?;
+    let second = held_response(&services, id).await;
+    assert_eq!(pipeline.calculator_total(), 1);
+    assert_eq!(hooks.payloads().len(), 1);
+    assert_eq!(api.call_count(), 2);
+    assert!(!reply.is_finished());
+    assert!(second
+        .response_references
+        .as_ref()
+        .unwrap()
+        .iter()
+        .all(|reference| !references.contains(reference)));
+    let disabled = services.control_response_breakpoint(id, false)?;
+    assert_eq!(disabled.phase, SessionControlPhase::Paused);
+    assert_eq!(disabled.response_references, second.response_references);
+    services.control_resume(id)?;
+    tokio::time::timeout(Duration::from_secs(10), reply).await???;
+    assert_eq!(api.call_count(), 2);
+    assert!(services.control_status(id)?.response_references.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn response_breakpoint_holds_plain_text_before_stop_hooks_and_completion() -> Result<()> {
+    let hooks = HookTestEnv::new("Stop", RECORD_AND_ALLOW_SCRIPT);
+    let (pipeline, api) = test_pipeline().await?;
+    let pipeline = pipeline.with_hook_manager(hooks.hook_manager());
+    let services = attach_services(&pipeline).await;
+    let id = &pipeline.session_id;
+    services.control_response_breakpoint(id, true)?;
+    api.on("plain response").reply("review this before Stop");
+    let cancel = CancellationToken::new();
+    let _cancel_on_drop = cancel.clone().drop_guard();
+    let reply = start_reply(services.clone(), id.clone(), "plain response", cancel);
+    let status = held_response(&services, id).await;
+    assert!(!reply.is_finished());
+    assert!(hooks.payloads().is_empty());
+    assert_eq!(api.call_count(), 1);
+    for reference in status.response_references.unwrap() {
+        assert!(!pipeline
+            .session_manager
+            .read_stored_message(id, &reference)
+            .await?
+            .message
+            .as_concat_text()
+            .is_empty());
+    }
+    services.control_response_breakpoint(id, false)?;
+    services.control_resume(id)?;
+    tokio::time::timeout(Duration::from_secs(10), reply).await???;
+    assert_eq!(hooks.payloads().len(), 1);
+    assert_eq!(api.call_count(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn removing_the_complete_response_receipt_regenerates_from_edited_context() -> Result<()> {
+    let (pipeline, api) = test_pipeline().await?;
+    let services = attach_services(&pipeline).await;
+    let id = &pipeline.session_id;
+    services.control_response_breakpoint(id, true)?;
+    api.on("regenerate this response")
+        .reply("replacement response");
+    api.on("regenerate this response")
+        .reply_with_distinct_ids(["discarded first ", "discarded second ", "discarded third"])
+        .times(1);
+    let cancel = CancellationToken::new();
+    let _cancel_on_drop = cancel.clone().drop_guard();
+    let reply = start_reply(
+        services.clone(),
+        id.clone(),
+        "regenerate this response",
+        cancel,
+    );
+    let first = held_response(&services, id)
+        .await
+        .response_references
+        .unwrap();
+    let rows = pipeline
+        .session_manager
+        .list_stored_messages(id, None, 100)
+        .await?
+        .messages;
+    assert_eq!(rows[0].message.as_concat_text(), "regenerate this response");
+    assert_eq!(
+        first,
+        rows.iter()
+            .skip(1)
+            .map(|row| row.reference.clone())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.message.as_concat_text().starts_with("discarded"))
+            .count(),
+        3
+    );
+    assert!(!reply.is_finished());
+    services
+        .edit_stored_context(
+            id.clone(),
+            StoredContextEdit {
+                operations: first
+                    .iter()
+                    .map(|reference| ContextEditOperation::Remove {
+                        reference: reference.clone(),
+                    })
+                    .collect(),
+                instructions: Some(ContextInstructions {
+                    system_prompt_override: Some("regeneration instruction marker".into()),
+                    system_prompt_extras: Vec::new(),
+                }),
+            },
+        )
+        .await?;
+    assert_eq!(
+        services.control_status(id)?.response_references.as_ref(),
+        Some(&first)
+    );
+    services.control_resume(id)?;
+    let second = held_response(&services, id)
+        .await
+        .response_references
+        .unwrap();
+    assert!(second.iter().all(|reference| !first.contains(reference)));
+    assert!(!second.is_empty());
+    assert_eq!(api.call_count(), 2);
+    let calls = api.calls();
+    assert!(calls[1].system_contains("regeneration instruction marker"));
+    assert!(calls[1].input_contains("regenerate this response"));
+    assert!(!calls[1].input_contains("discarded"));
+    for reference in &first {
+        assert!(pipeline
+            .session_manager
+            .read_stored_message(id, reference)
+            .await
+            .is_err());
+    }
+    assert!(!reply.is_finished());
+    services.control_response_breakpoint(id, false)?;
+    services.control_resume(id)?;
+    tokio::time::timeout(Duration::from_secs(10), reply).await???;
+    assert_eq!(api.call_count(), 2);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn returned_error_after_response_publication_clears_receipt_without_poisoning() -> Result<()>
+{
+    let (pipeline, api) = test_pipeline().await?;
+    let services = attach_services(&pipeline).await;
+    let id = &pipeline.session_id;
+    services.control_response_breakpoint(id, true)?;
+    let response = api
+        .on("response before load error")
+        .hold_reply("committed before load error");
+    struct Release(super::dummy_api::ResponseGate, CancellationToken);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.release();
+            self.1.cancel();
+        }
+    }
+    let cancel = CancellationToken::new();
+    let _release = Release(response.clone(), cancel.clone());
+    let mut reply = start_reply(
+        services.clone(),
+        id.clone(),
+        "response before load error",
+        cancel,
+    );
+    tokio::time::timeout(Duration::from_secs(10), response.entered()).await?;
+    let pool = pipeline.session_manager.storage().pool().await?;
+    let damaged: Result<(i64, String)> = async {
+        let saved = sqlx::query_as::<_, (i64, String)>(
+            "SELECT id, content_json FROM messages WHERE session_id = ? ORDER BY message_order, id LIMIT 1",
+        ).bind(id).fetch_one(pool).await?;
+        sqlx::query("UPDATE messages SET content_json = '{' WHERE id = ?")
+            .bind(saved.0).execute(pool).await?;
+        Ok(saved)
+    }.await;
+    response.release();
+    let ended = tokio::time::timeout(Duration::from_secs(10), &mut reply).await;
+    if ended.is_err() {
+        reply.abort();
+        let _ = reply.await;
+    }
+    if let Ok((reference, content)) = &damaged {
+        sqlx::query("UPDATE messages SET content_json = ? WHERE id = ?")
+            .bind(content)
+            .bind(reference)
+            .execute(pool)
+            .await?;
+    }
+    damaged?;
+    let error = ended??.expect_err("the settlement read must report stored corruption");
+    assert!(error.downcast_ref::<serde_json::Error>().is_some());
+    let status = services.control_status(id)?;
+    assert_eq!(status.phase, SessionControlPhase::Paused);
+    assert!(status.pause_after_response);
+    assert!(status.response_references.is_none());
+    assert!(status.detail.is_none());
+    assert_eq!(api.call_count(), 1);
+    assert_eq!(
+        pipeline
+            .session()
+            .await?
+            .conversation
+            .unwrap()
+            .last()
+            .unwrap()
+            .as_concat_text(),
+        "committed before load error"
+    );
+    services.control_resume(id)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn response_breakpoint_cancellation_settles_tool_text_empty_and_error_batches() -> Result<()>
+{
+    for kind in ["tool", "text", "empty", "error"] {
+        let expected_calls = if kind == "error" {
+            // Transport retries finish inside the one admitted inference.
+            goose_providers::retry::DEFAULT_MAX_RETRIES + 1
+        } else {
+            1
+        };
+        let hooks = HookTestEnv::new("PreToolUse", RECORD_AND_ALLOW_SCRIPT);
+        let (pipeline, api) = test_pipeline().await?;
+        let pipeline = pipeline.with_hook_manager(hooks.hook_manager());
+        let services = attach_services(&pipeline).await;
+        let id = &pipeline.session_id;
+        services.control_response_breakpoint(id, true)?;
+        match kind {
+            "tool" => {
+                api.on("cancel held response").call(ADD, value(5));
+            }
+            "text" => {
+                api.on("cancel held response").reply("held response");
+            }
+            "empty" => {
+                api.on("cancel held response").reply("");
+            }
+            _ => {
+                api.on("cancel held response")
+                    .server_error("controlled inference failure");
+            }
+        }
+        let cancel = CancellationToken::new();
+        let _cancel_on_drop = cancel.clone().drop_guard();
+        let reply = start_reply(
+            services.clone(),
+            id.clone(),
+            "cancel held response",
+            cancel.clone(),
+        );
+        let references = held_response(&services, id)
+            .await
+            .response_references
+            .unwrap();
+        assert!(!references.is_empty());
+        assert_eq!(api.call_count(), expected_calls);
+        let mut requests = std::collections::HashSet::new();
+        let mut empty_message = false;
+        for reference in &references {
+            let message = pipeline
+                .session_manager
+                .read_stored_message(id, reference)
+                .await?
+                .message;
+            requests.extend(
+                message
+                    .get_tool_request_ids()
+                    .into_iter()
+                    .map(str::to_owned),
+            );
+            empty_message |= message.content.is_empty();
+        }
+        if kind == "empty" {
+            assert!(empty_message);
+        }
+        assert!(!reply.is_finished());
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(10), reply).await???;
+        let status = services.control_status(id)?;
+        assert_eq!(status.phase, SessionControlPhase::Paused);
+        assert!(status.response_references.is_none());
+        assert!(status.detail.is_none());
+        let session = pipeline.session().await?;
+        let answers = session
+            .conversation
+            .as_ref()
+            .unwrap()
+            .iter()
+            .flat_map(Message::get_tool_response_ids)
+            .collect::<std::collections::HashSet<_>>();
+        assert!(requests.iter().all(|id| answers.contains(id.as_str())));
+        assert_eq!(pipeline.calculator_total(), 0);
+        assert!(hooks.payloads().is_empty());
+        assert_eq!(api.call_count(), expected_calls);
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn response_breakpoint_checks_actual_preparation_and_preserves_known_unsupported_prompt(
+) -> Result<()> {
+    use super::dummy_api::ProviderFeatures;
+    use super::pipeline::test_pipeline_with;
+    let hooks = HookTestEnv::new("UserPromptSubmit", RECORD_AND_ALLOW_SCRIPT);
+    let (pipeline, api) = test_pipeline_with(ProviderFeatures {
+        manages_own_context: true,
+        ..Default::default()
+    })
+    .await?;
+    let pipeline = pipeline.with_hook_manager(hooks.hook_manager());
+    let services = attach_services(&pipeline).await;
+    let id = &pipeline.session_id;
+    let unsupported = services.provider(id).await?;
+    services.control_response_breakpoint(id, true)?;
+    let error = tokio::time::timeout(
+        Duration::from_secs(10),
+        start_reply(
+            services.clone(),
+            id.clone(),
+            "unknown provider capability",
+            CancellationToken::new(),
+        ),
+    )
+    .await??
+    .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("providers managing their own context"));
+    let status = services.control_status(id)?;
+    assert_eq!(status.phase, SessionControlPhase::Paused);
+    assert!(status.response_references.is_none());
+    assert!(status.detail.is_none());
+    assert_eq!(api.call_count(), 0);
+    assert_eq!(hooks.payloads().len(), 1);
+    assert_eq!(
+        pipeline
+            .session()
+            .await?
+            .conversation
+            .unwrap()
+            .last()
+            .unwrap()
+            .as_concat_text(),
+        "unknown provider capability"
+    );
+    services.control_response_breakpoint(id, false)?;
+    services.control_resume(id)?;
+
+    let response = api
+        .on("known unsupported prompt")
+        .hold_reply("known unsupported response");
+    struct Release(super::dummy_api::ResponseGate);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+    let _release = Release(response.clone());
+    let cancel = CancellationToken::new();
+    let _cancel_on_drop = cancel.clone().drop_guard();
+    let reply = start_reply(
+        services.clone(),
+        id.clone(),
+        "known unsupported prompt",
+        cancel,
+    );
+    tokio::time::timeout(Duration::from_secs(10), response.entered()).await?;
+    services.control_pause(id)?;
+    response.release();
+    observed(|| services.control_status(id).unwrap().phase == SessionControlPhase::Paused).await;
+    let before = pipeline.session().await?;
+    let error = services.control_response_breakpoint(id, true).unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("providers managing their own context"));
+    assert!(!reply.is_finished());
+    assert!(!services.control_status(id)?.pause_after_response);
+    let after = pipeline.session().await?;
+    assert_eq!(after.conversation, before.conversation);
+    assert_eq!(
+        after.stored_message_references,
+        before.stored_message_references
+    );
+    assert_eq!(hooks.payloads().len(), 2);
+    services.control_resume(id)?;
+    tokio::time::timeout(Duration::from_secs(10), reply).await???;
+    assert_eq!(api.call_count(), 1);
+
+    let (supported, supported_api) = test_pipeline().await?;
+    let provider = supported
+        .services()
+        .await
+        .provider(&supported.session_id)
+        .await?;
+    services.providers.set_provider(id, provider).await;
+    services.control_response_breakpoint(id, true)?;
+    supported_api
+        .on("rebuilt supported machine")
+        .reply("supported response");
+    let cancel = CancellationToken::new();
+    let _cancel_on_drop = cancel.clone().drop_guard();
+    let reply = start_reply(
+        services.clone(),
+        id.clone(),
+        "rebuilt supported machine",
+        cancel,
+    );
+    held_response(&services, id).await;
+    services.control_response_breakpoint(id, false)?;
+    services.control_resume(id)?;
+    tokio::time::timeout(Duration::from_secs(10), reply).await???;
+    services.providers.set_provider(id, unsupported).await;
+    services.control_response_breakpoint(id, true)?;
+    let error = tokio::time::timeout(
+        Duration::from_secs(10),
+        start_reply(
+            services.clone(),
+            id.clone(),
+            "rebuilt unsupported machine",
+            CancellationToken::new(),
+        ),
+    )
+    .await??
+    .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("providers managing their own context"));
+    assert_eq!(api.call_count(), 1);
+    assert_eq!(supported_api.call_count(), 1);
+    assert!(services.control_status(id)?.detail.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn armed_idle_close_and_reload_intercept_the_next_response() -> Result<()> {
+    let (pipeline, api) = test_pipeline().await?;
+    let services = attach_services(&pipeline).await;
+    let id = &pipeline.session_id;
+    let provider = services.provider(id).await?;
+    services.control_response_breakpoint(id, true)?;
+    assert!(services.detach_session(id, 1).await);
+    assert!(services.control_status(id)?.pause_after_response);
+    assert_eq!(api.call_count(), 0);
+    attach_services(&pipeline).await;
+    services.providers.set_provider(id, provider).await;
+    api.on("after armed reload").reply("reloaded response");
+    let cancel = CancellationToken::new();
+    let _cancel_on_drop = cancel.clone().drop_guard();
+    let reply = start_reply(services.clone(), id.clone(), "after armed reload", cancel);
+    let status = held_response(&services, id).await;
+    assert!(status.pause_after_response);
+    assert!(!reply.is_finished());
+    assert_eq!(api.call_count(), 1);
+    services.control_response_breakpoint(id, false)?;
+    services.control_resume(id)?;
+    tokio::time::timeout(Duration::from_secs(10), reply).await???;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn response_breakpoint_preserves_an_accepted_steer_once() -> Result<()> {
+    let (pipeline, api) = test_pipeline().await?;
+    let services = attach_services(&pipeline).await;
+    let id = &pipeline.session_id;
+    services.control_response_breakpoint(id, true)?;
+    let response = api
+        .on("start a steered task")
+        .hold_reply("first held answer");
+    api.on("accepted teacher steer")
+        .reply("answer after the steer");
+    struct Release(super::dummy_api::ResponseGate);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+    let _release = Release(response.clone());
+    let cancel = CancellationToken::new();
+    let _cancel_on_drop = cancel.clone().drop_guard();
+    let reply = start_reply(services.clone(), id.clone(), "start a steered task", cancel);
+    tokio::time::timeout(Duration::from_secs(10), response.entered()).await?;
+    services
+        .steer(id, Message::user().with_text("accepted teacher steer"))
+        .await?;
+    response.release();
+    let first = held_response(&services, id).await;
+    assert!(services
+        .steer(id, Message::user().with_text("rejected teacher steer"))
+        .await
+        .is_err());
+    services.control_resume(id)?;
+    let second = held_response(&services, id).await;
+    assert_ne!(first.response_references, second.response_references);
+    assert_eq!(api.call_count(), 2);
+    let history = pipeline.session().await?.conversation.unwrap();
+    assert_eq!(
+        history
+            .iter()
+            .filter(|message| message.as_concat_text() == "accepted teacher steer")
+            .count(),
+        1
+    );
+    assert!(!history
+        .iter()
+        .any(|message| message.as_concat_text() == "rejected teacher steer"));
+    services.control_response_breakpoint(id, false)?;
+    services.control_resume(id)?;
+    tokio::time::timeout(Duration::from_secs(10), reply).await???;
+    assert_eq!(api.call_count(), 2);
+    Ok(())
 }
 
 #[tokio::test]
@@ -780,8 +1360,8 @@ async fn edited_offered_call_reenters_hooks_and_approval_before_execution() -> R
         .with_hook_manager(hooks.hook_manager())
         .with_goose_mode(GooseMode::Approve)
         .await;
-    let services = pipeline.services().await.clone();
-    let control = services.runtime.ensure_control(&pipeline.session_id);
+    let services = attach_services(&pipeline).await;
+    services.control_response_breakpoint(&pipeline.session_id, true)?;
     let response = api.on("edit an offered call").hold_call(ADD, value(7));
     api.on("result: 9").reply("finished after edit");
     let cancel = CancellationToken::new();
@@ -800,10 +1380,11 @@ async fn edited_offered_call_reenters_hooks_and_approval_before_execution() -> R
         cancel,
     );
     tokio::time::timeout(Duration::from_secs(10), response.entered()).await?;
-    control.request_pause(|| false)?;
+    assert!(services
+        .control_response_breakpoint(&pipeline.session_id, false)
+        .is_err());
     response.release();
-    observed(|| control.snapshot(&pipeline.session_id, None).phase == SessionControlPhase::Paused)
-        .await;
+    let held = held_response(&services, &pipeline.session_id).await;
     let stored = pipeline
         .session_manager
         .list_stored_messages(&pipeline.session_id, None, 100)
@@ -812,6 +1393,11 @@ async fn edited_offered_call_reenters_hooks_and_approval_before_execution() -> R
         .into_iter()
         .find(|row| row.message.is_tool_call())
         .unwrap();
+    assert!(held
+        .response_references
+        .as_ref()
+        .unwrap()
+        .contains(&stored.reference));
     let original = stored.message.clone();
     let mut content = original.content.clone();
     let call_id = {
@@ -877,6 +1463,12 @@ async fn edited_offered_call_reenters_hooks_and_approval_before_execution() -> R
     services
         .submit_tool_confirmation(&pipeline.session_id, &call_id, Permission::AllowOnce)
         .await?;
+    let final_response = held_response(&services, &pipeline.session_id).await;
+    assert!(!reply.is_finished());
+    assert_eq!(api.call_count(), 2);
+    assert_ne!(held.response_references, final_response.response_references);
+    services.control_response_breakpoint(&pipeline.session_id, false)?;
+    services.control_resume(&pipeline.session_id)?;
     tokio::time::timeout(Duration::from_secs(10), reply).await???;
     assert_eq!(pipeline.calculator_total(), 9);
     assert_eq!(api.call_count(), 2);

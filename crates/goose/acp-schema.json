@@ -1330,6 +1330,18 @@
         "heldInput": {
           "type": "boolean"
         },
+        "pauseAfterResponse": {
+          "type": "boolean"
+        },
+        "responseReferences": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
         "detail": {
           "type": [
             "string",
@@ -1340,7 +1352,8 @@
       "required": [
         "sessionId",
         "phase",
-        "heldInput"
+        "heldInput",
+        "pauseAfterResponse"
       ],
       "x-side": "agent"
     },
@@ -1377,6 +1390,24 @@
       ],
       "x-side": "agent",
       "x-method": "_goose/unstable/session/control/resume"
+    },
+    "SessionControlResponseBreakpointRequest_unstable": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "enabled": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "sessionId",
+        "enabled"
+      ],
+      "x-side": "agent",
+      "x-method": "_goose/unstable/session/control/response_breakpoint"
     },
     "StoredContextCompactRequest_unstable": {
       "type": "object",
@@ -8000,6 +8031,15 @@
                   ],
                   "description": "Params for _goose/unstable/session/control/resume",
                   "title": "SessionControlResumeRequest_unstable"
+                },
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/$defs/SessionControlResponseBreakpointRequest_unstable"
+                    }
+                  ],
+                  "description": "Params for _goose/unstable/session/control/response_breakpoint",
+                  "title": "SessionControlResponseBreakpointRequest_unstable"
                 },
                 {
                   "allOf": [

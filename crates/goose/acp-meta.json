@@ -81,6 +81,11 @@
       "responseType": "SessionControlResponse_unstable"
     },
     {
+      "method": "_goose/unstable/session/control/response_breakpoint",
+      "requestType": "SessionControlResponseBreakpointRequest_unstable",
+      "responseType": "SessionControlResponse_unstable"
+    },
+    {
       "method": "_goose/unstable/session/context/compact",
       "requestType": "StoredContextCompactRequest_unstable",
       "responseType": "StoredContextCompactionResponse_unstable"

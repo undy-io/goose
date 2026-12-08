@@ -166,6 +166,14 @@ impl AcpConnection {
         self.on_session_control_resume(req)
     }
 
+    #[custom_method(SessionControlResponseBreakpointRequest)]
+    async fn dispatch_session_control_response_breakpoint(
+        &self,
+        req: SessionControlResponseBreakpointRequest,
+    ) -> Result<SessionControlResponse, agent_client_protocol::Error> {
+        self.on_session_control_response_breakpoint(req)
+    }
+
     #[custom_method(StoredContextCompactRequest)]
     async fn dispatch_compact_stored_context(
         &self,
